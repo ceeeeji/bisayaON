@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Annotated, Literal
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, or_
 from sqlalchemy.orm import Session, aliased
@@ -8,6 +8,7 @@ from database import get_db
 from models import User, ActivityLog
 from security import require_admin
 from audit import add_event, audit_failures, identify_actor, identify_target
+from account_deletion import delete_account
 
 router = APIRouter(prefix="/api/admin", tags=["Administration"])
 
@@ -56,6 +57,20 @@ def update_user_status(user_id: int, payload: UserStatusUpdate, admin: Annotated
     db.commit()
     db.refresh(user)
     return user
+
+@router.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+@audit_failures("account_deletion")
+def delete_user(user_id: int, admin: Annotated[User, Depends(require_admin)], db: Annotated[Session, Depends(get_db)]) -> Response:
+    identify_actor(db, admin)
+    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+    identify_target(db, user)
+    if user is None:
+        raise HTTPException(404, "User account not found.")
+    if user.role != "user":
+        raise HTTPException(403, "Administrator accounts cannot be deleted here.")
+    add_event(db, "account_deletion", actor=admin.id, description="Account deleted by an administrator.")
+    delete_account(db, user)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 class LogResponse(BaseModel):
     id: int
