@@ -1,0 +1,362 @@
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+
+
+class SelectedScanImage {
+  const SelectedScanImage({required this.name, required this.bytes});
+  final String name;
+  final Uint8List bytes;
+}
+
+class ImageSelectionPanel extends StatefulWidget {
+  const ImageSelectionPanel({
+    super.key,
+    required this.value,
+    required this.onChanged,
+  });
+  final SelectedScanImage? value;
+  final ValueChanged<SelectedScanImage?> onChanged;
+
+  @override
+  State<ImageSelectionPanel> createState() => _ImageSelectionPanelState();
+}
+
+class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
+  static const _maxBytes = 20 * 1024 * 1024;
+  static const _types = XTypeGroup(
+    label: 'Images',
+    extensions: ['jpg', 'jpeg', 'png', 'webp'],
+    mimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+    uniformTypeIdentifiers: [
+      'public.jpeg',
+      'public.png',
+      'org.webmproject.webp',
+    ],
+  );
+  bool _busy = false;
+  bool _dragging = false;
+  String? _error;
+
+  Future<void> _choose() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final file = await openFile(acceptedTypeGroups: [_types]);
+      if (file != null && mounted) await _read(file);
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } catch (error, stackTrace) {
+      debugPrint('Image selection failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (mounted) {
+        setState(
+          () => _error =
+              'Could not open this image. Try another JPG, PNG or WebP file.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _drop(List<XFile> files) async {
+    if (_busy) return;
+    setState(() {
+      _dragging = false;
+      _error = null;
+    });
+    if (files.length != 1) {
+      setState(() => _error = 'Drop one image at a time.');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await _read(files.single);
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } catch (error, stackTrace) {
+      debugPrint('Image drop failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (mounted) {
+        setState(
+          () => _error =
+              'Could not read this image. Try another JPG, PNG or WebP file.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  bool _hasImageSignature(Uint8List bytes) {
+    if (bytes.length < 12) return false;
+    final png =
+        bytes[0] == 137 &&
+        bytes[1] == 80 &&
+        bytes[2] == 78 &&
+        bytes[3] == 71 &&
+        bytes[4] == 13 &&
+        bytes[5] == 10 &&
+        bytes[6] == 26 &&
+        bytes[7] == 10;
+    final jpeg = bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255;
+    final webp =
+        String.fromCharCodes(bytes.sublist(0, 4)) == 'RIFF' &&
+        String.fromCharCodes(bytes.sublist(8, 12)) == 'WEBP';
+    return png || jpeg || webp;
+  }
+
+  Future<void> _read(XFile file) async {
+    final extension = file.name.split('.').last.toLowerCase();
+    if (!['jpg', 'jpeg', 'png', 'webp'].contains(extension)) {
+      throw const FormatException('Choose a JPG, PNG or WebP image.');
+    }
+    if (await file.length() > _maxBytes) {
+      throw const FormatException('Choose an image smaller than 20 MB.');
+    }
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty ||
+        bytes.length > _maxBytes ||
+        !_hasImageSignature(bytes)) {
+      throw const FormatException(
+        'This file is not a supported image, or exceeds 20 MB.',
+      );
+    }
+    ui.Codec? codec;
+    ui.Image? decodedImage;
+    try {
+      // Flutter Web cannot read width/height from an encoded ImageDescriptor.
+      // Decode through the supported codec API, then inspect the actual image.
+      codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      decodedImage = frame.image;
+      if (decodedImage.width <= 0 ||
+          decodedImage.height <= 0 ||
+          decodedImage.width * decodedImage.height > 40000000) {
+        throw const FormatException(
+          'Choose an image with fewer than 40 million pixels.',
+        );
+      }
+    } finally {
+      decodedImage?.dispose();
+      codec?.dispose();
+    }
+    if (!mounted) return;
+    widget.onChanged(SelectedScanImage(name: file.name, bytes: bytes));
+  }
+
+  Future<void> _inspect(SelectedScanImage image) async {
+    await showDialog<void>(context: context, builder: (dialogContext) {
+      final width = MediaQuery.sizeOf(dialogContext).width;
+      return Dialog(
+        clipBehavior: Clip.antiAlias,
+        insetPadding: EdgeInsets.all(width < 600 ? 12 : 40),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1100, maxHeight: 760),
+          child: Column(children: [
+            ListTile(
+              leading: const Icon(Icons.zoom_in),
+              title: Text(image.name, overflow: TextOverflow.ellipsis, maxLines: 1),
+              subtitle: const Text('Scroll or pinch to zoom. Drag to pan.'),
+              trailing: IconButton(tooltip: 'Close image', icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(dialogContext)),
+            ),
+            Expanded(child: SizedBox.expand(child: ColoredBox(
+              color: const Color(0xFF142923),
+              child: InteractiveViewer(minScale: 1, maxScale: 6,
+                child: Image.memory(image.bytes, fit: BoxFit.contain)),
+            ))),
+          ]),
+        ),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final selected = widget.value;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: scheme.primary.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(
+                Icons.add_photo_alternate_outlined,
+                color: scheme.primary,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'Your image',
+                style: theme.textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'Choose a clear photo of a sign or document.',
+          style: TextStyle(color: scheme.onSurfaceVariant, height: 1.6),
+        ),
+        const SizedBox(height: 24),
+        DropTarget(
+          enable: !_busy,
+          onDragEntered: (_) => setState(() => _dragging = true),
+          onDragExited: (_) => setState(() => _dragging = false),
+          onDragDone: (details) => _drop(details.files),
+          child: Semantics(
+            label: selected == null ? 'Choose an image or drop it here' : 'Open image preview',
+            button: true,
+            child: InkWell(
+              onTap: _busy ? null : selected == null ? _choose : () => _inspect(selected),
+              borderRadius: BorderRadius.circular(16),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 150),
+                height: 340,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: _dragging
+                      ? scheme.primary.withValues(alpha: 0.16)
+                      : selected == null ? scheme.primary.withValues(alpha: 0.06) : theme.scaffoldBackgroundColor,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: _dragging ? scheme.primary : scheme.outline,
+                    width: _dragging ? 2 : 1,
+                  ),
+                ),
+                child: _busy
+                    ? const Center(child: CircularProgressIndicator())
+                    : _dragging
+                    ? Center(
+                        child: Text(
+                          'Drop your image here',
+                          style: TextStyle(
+                            color: scheme.primary,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    : selected == null
+                    ? Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: scheme.surface,
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(color: scheme.outline),
+                            ),
+                            child: Icon(Icons.add_photo_alternate_outlined,
+                              color: scheme.primary, size: 40),
+                          ),
+                          const SizedBox(height: 18),
+                          Text(
+                            'Drag an image here',
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'or click to choose a file',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: scheme.onSurfaceVariant),
+                          ),
+                          const SizedBox(height: 14),
+                          Text(
+                            'JPG, PNG or WebP · Up to 20 MB',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: scheme.onSurfaceVariant,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      )
+                    : Image.memory(
+                        selected.bytes,
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, error, stack) => const Center(
+                          child: Text(
+                            'The image preview could not be displayed.',
+                          ),
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        ),
+        if (selected != null) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  selected.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              IconButton(tooltip: 'Enlarge image', icon: const Icon(Icons.zoom_in),
+                onPressed: _busy ? null : () => _inspect(selected)),
+              IconButton(
+                tooltip: 'Remove image',
+                onPressed: _busy
+                    ? null
+                    : () {
+                        setState(() => _error = null);
+                        widget.onChanged(null);
+                      },
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ],
+          ),
+        ],
+        if (_error != null) ...[
+          const SizedBox(height: 12),
+          Text(_error!, style: TextStyle(color: scheme.error)),
+        ],
+        const SizedBox(height: 20),
+        FilledButton.icon(
+          onPressed: _busy ? null : _choose,
+          icon: const Icon(Icons.upload_outlined),
+          label: Text(selected == null ? 'Upload Image' : 'Replace Image'),
+        ),
+        const SizedBox(height: 12),
+        if (selected != null)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text('Image ready. Text extraction is coming soon.'),
+          ),
+        FilledButton.icon(
+          onPressed: null,
+          icon: Icon(Icons.document_scanner_outlined),
+          label: Text('Extract Text'),
+        ),
+      ],
+    );
+  }
+}
