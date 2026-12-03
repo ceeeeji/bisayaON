@@ -6,6 +6,8 @@ from fastapi.responses import JSONResponse
 from admin import router as admin_router
 from auth import router as auth_router
 from account import router as account_router
+from documents import router as documents_router
+
 
 app = FastAPI(title="bisayaON API")
 
@@ -18,18 +20,32 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
 app.include_router(admin_router)
 app.include_router(auth_router)
 app.include_router(account_router)
+app.include_router(documents_router)
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_error_handler(request: Request, exc: RequestValidationError):
+async def validation_error_handler(
+    request: Request,
+    exc: RequestValidationError,
+):
     errors = [
-        {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+        {
+            "loc": error["loc"],
+            "msg": error["msg"],
+            "type": error["type"],
+        }
         for error in exc.errors()
     ]
-    return JSONResponse(status_code=422, content={"detail": errors})
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": errors},
+    )
 
 
 @app.get("/health")

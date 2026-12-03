@@ -23,18 +23,26 @@ class SecuritySettings(BaseSettings):
     )
 
     JWT_SECRET_KEY: SecretStr = Field(min_length=32)
-    JWT_ACCESS_TOKEN_MINUTES: int = Field(default=30, ge=1, le=1440)
+
+    JWT_ACCESS_TOKEN_MINUTES: int = Field(
+        default=30,
+        ge=1,
+        le=1440,
+    )
 
 
 settings = SecuritySettings()
+
 bearer = HTTPBearer(auto_error=False)
 
 
-def authentication_error():
+def authentication_error() -> HTTPException:
     return HTTPException(
         status_code=401,
         detail="Please log in again.",
-        headers={"WWW-Authenticate": "Bearer"},
+        headers={
+            "WWW-Authenticate": "Bearer"
+        },
     )
 
 
@@ -45,7 +53,8 @@ def create_access_token(user_id: int) -> str:
         {
             "sub": str(user_id),
             "iat": now,
-            "exp": now + timedelta(
+            "exp": now
+            + timedelta(
                 minutes=settings.JWT_ACCESS_TOKEN_MINUTES
             ),
             "iss": "bisayaON",
@@ -55,12 +64,16 @@ def create_access_token(user_id: int) -> str:
         algorithm="HS256",
     )
 
+
 def get_current_user(
     credentials: Annotated[
         HTTPAuthorizationCredentials | None,
         Depends(bearer),
     ],
-    db: Annotated[Session, Depends(get_db)],
+    db: Annotated[
+        Session,
+        Depends(get_db),
+    ],
 ) -> User:
     if credentials is None:
         raise authentication_error()
@@ -72,7 +85,15 @@ def get_current_user(
             algorithms=["HS256"],
             issuer="bisayaON",
             audience="bisayaON-api",
-            options={"require": ["sub", "iat", "exp", "iss", "aud"]},
+            options={
+                "require": [
+                    "sub",
+                    "iat",
+                    "exp",
+                    "iss",
+                    "aud",
+                ]
+            },
         )
 
         subject = payload["sub"]
@@ -93,15 +114,40 @@ def get_current_user(
     except InvalidTokenError:
         raise authentication_error() from None
 
-    user = db.get(User, user_id)
+    user = db.get(
+        User,
+        user_id,
+    )
 
     if user is None:
         raise authentication_error()
 
+    if not user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "This account has been deactivated. "
+                "Please contact an administrator."
+            ),
+        )
+
+    if user.email_verified_at is None:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "This email address has not "
+                "been verified."
+            ),
+        )
+
     return user
 
+
 def require_admin(
-    current_user: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[
+        User,
+        Depends(get_current_user),
+    ],
 ) -> User:
     if current_user.role != "admin":
         raise HTTPException(
@@ -109,4 +155,4 @@ def require_admin(
             detail="Administrator access required.",
         )
 
-    return current_user 
+    return current_user
