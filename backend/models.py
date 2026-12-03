@@ -152,6 +152,18 @@ class EmailOtpChallenge(Base):
 
 class DocumentRecord(Base):
     __tablename__ = "documents"
+    __table_args__ = (
+        CheckConstraint(
+            "scan_type IN ('signage', 'document')",
+            name="documents_scan_type_check",
+        ),
+    )
+
+    # NULL identifies older records whose original scan choice is unknown.
+    scan_type: Mapped[str | None] = mapped_column(
+        String(10),
+        nullable=True,
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,

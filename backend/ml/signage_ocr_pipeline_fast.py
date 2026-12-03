@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import logging
+from time import perf_counter
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
@@ -30,6 +32,8 @@ from .signage_localizer_v2 import preprocess_signage_image_v2_with_status
 from .signage_localizer_v3 import preprocess_signage_image_v3_with_status
 
 
+_LOG = logging.getLogger("uvicorn.error")
+TESSERACT_JOB_TIMEOUT_SECONDS = 45
 FAST_ACCEPT_SCORE = 0.65
 FAST_PSMS = (6, 11)
 
@@ -64,6 +68,19 @@ class FastSignageOCRResult:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _limit_long_edge(image: Image.Image, max_side: int | None) -> Image.Image:
+    """Downsample only when needed; keep the aspect ratio and image mode."""
+    if max_side is None:
+        return image
+    if max_side < 1:
+        raise ValueError("OCR image limit must be positive.")
+    if max(image.size) <= max_side:
+        return image
+    result = image.copy()
+    result.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return result
 
 
 def _build_source_images(rgb: Image.Image) -> Dict[str, tuple]:
@@ -215,21 +232,21 @@ def _run_missing_jobs(
                 tessdata_dir,
                 candidate["language"],
                 candidate["psm"],
+                timeout_seconds=TESSERACT_JOB_TIMEOUT_SECONDS,
+                thread_limit=1,
             ): key
             for key, candidate
             in unique_jobs.items()
         }
 
-        for future in as_completed(
-            future_to_key
-        ):
-            key = future_to_key[
-                future
-            ]
-
-            ocr_cache[
-                key
-            ] = future.result()
+        try:
+            for future in as_completed(future_to_key):
+                key = future_to_key[future]
+                ocr_cache[key] = future.result()
+        except Exception:
+            for pending in future_to_key:
+                pending.cancel()
+            raise
 
     return len(
         unique_jobs
@@ -373,6 +390,8 @@ def extract_signage_text_fast(
     fast_accept_score: float = (
         FAST_ACCEPT_SCORE
     ),
+    max_input_side: int | None = None,
+    max_candidate_side: int | None = None,
     include_debug_candidates: (
         bool
     ) = False,
@@ -408,6 +427,12 @@ def extract_signage_text_fast(
         image
     )
 
+    original_size = rgb.size
+    rgb = _limit_long_edge(rgb, max_input_side)
+    if rgb.size != original_size:
+        _LOG.info("Signage OCR input resize: %sx%s -> %sx%s",
+                  *original_size, *rgb.size)
+
     custom_model = (
         Path(
             model_path
@@ -438,11 +463,22 @@ def extract_signage_text_fast(
         )
     )
 
+    prep_started = perf_counter()
     source_images = (
         _build_source_images(
             rgb
         )
     )
+
+    if max_candidate_side is not None:
+        for pipeline, (processed, status) in source_images.items():
+            limited = _limit_long_edge(processed, max_candidate_side)
+            if limited.size != processed.size:
+                _LOG.info("Signage OCR candidate resize: %s %sx%s -> %sx%s",
+                          pipeline, *processed.size, *limited.size)
+            source_images[pipeline] = (limited, status)
+
+    _LOG.info("Signage localization/preprocessing: %.2fs", perf_counter() - prep_started)
 
     configured_workers = (
         max_workers
@@ -484,6 +520,7 @@ def extract_signage_text_fast(
             )
         )
 
+        stage_started = perf_counter()
         fast_jobs = (
             _run_missing_jobs(
                 fast_prepared,
@@ -493,6 +530,8 @@ def extract_signage_text_fast(
                 workers=workers,
             )
         )
+
+        _LOG.info("Signage fast OCR: jobs=%s elapsed=%.2fs", fast_jobs, perf_counter() - stage_started)
 
         fast_candidates = (
             _materialize_and_score(
@@ -558,6 +597,7 @@ def extract_signage_text_fast(
 
             return result
 
+        stage_started = perf_counter()
         medium_prepared = (
             _prepare_candidates(
                 source_images,
@@ -576,6 +616,8 @@ def extract_signage_text_fast(
             tessdata_dir=tessdata_dir,
             workers=workers,
         )
+
+        _LOG.info("Signage extended preparation/OCR: %.2fs", perf_counter() - stage_started)
 
         medium_candidates = (
             _materialize_and_score(

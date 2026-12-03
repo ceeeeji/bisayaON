@@ -1,7 +1,11 @@
 from asyncio import to_thread
+import logging
+from threading import Lock
+from time import perf_counter
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import (
@@ -22,6 +26,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from database import get_db
+from ml.document_ocr import extract_document_text
 from ml.signage_ocr_pipeline_fast import extract_signage_text_fast
 from models import DocumentRecord, User
 from security import get_current_user
@@ -44,7 +49,13 @@ IMAGE_STORAGE_DIR = (
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_IMAGE_PIXELS = 40_000_000
-OCR_MAX_WORKERS = 8
+OCR_MAX_WORKERS = 4
+# API-only signage limits; document and offline OCR are unchanged.
+SIGNAGE_MAX_INPUT_SIDE = 2048
+SIGNAGE_MAX_CANDIDATE_SIDE = 2400
+_OCR_LOCK = Lock()
+_OCR_LOG = logging.getLogger("uvicorn.error")
+ScanType = Literal["signage", "document"]
 
 ALLOWED_IMAGE_FORMATS = {
     "JPEG": {
@@ -68,6 +79,7 @@ class DocumentResponse(BaseModel):
 
     id: int
     owner_user_id: int
+    scan_type: ScanType | None
 
     original_ocr_text: str
     edited_ocr_text: str
@@ -180,6 +192,38 @@ def _resolve_stored_image_path(
     return absolute_path
 
 
+class OCRBusyError(RuntimeError):
+    pass
+
+
+def _extract_text_guarded(image_bytes: bytes, scan_type: ScanType) -> str:
+    # The worker owns the lock until OCR really finishes, even if the client
+    # disconnects or the awaiting coroutine is cancelled.
+    if not _OCR_LOCK.acquire(blocking=False):
+        raise OCRBusyError("Another OCR request is still processing.")
+    started = perf_counter()
+    try:
+        with Image.open(BytesIO(image_bytes)) as image:
+            width, height = image.size
+        _OCR_LOG.info("OCR start: type=%s size=%sx%s bytes=%s", scan_type,
+                      width, height, len(image_bytes))
+        if scan_type == "document":
+            return extract_document_text(image_bytes).strip()
+        result = extract_signage_text_fast(
+            image_bytes,
+            max_workers=OCR_MAX_WORKERS,
+            max_input_side=SIGNAGE_MAX_INPUT_SIDE,
+            max_candidate_side=SIGNAGE_MAX_CANDIDATE_SIDE,
+        )
+        _OCR_LOG.info("OCR signage: stage=%s jobs=%s", result.stage,
+                      result.unique_ocr_jobs)
+        return result.text.strip()
+    finally:
+        _OCR_LOG.info("OCR end: type=%s elapsed=%.2fs", scan_type,
+                      perf_counter() - started)
+        _OCR_LOCK.release()
+
+
 @router.post(
     "",
     response_model=DocumentResponse,
@@ -188,6 +232,7 @@ def _resolve_stored_image_path(
 async def create_document(
     file: UploadFile = File(...),
     store_image: bool = Form(False),
+    scan_type: ScanType = Form("signage"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DocumentRecord:
@@ -255,16 +300,15 @@ async def create_document(
         )
 
     try:
-        # OCR is CPU/process-heavy. Run the synchronous staged OCR
-        # pipeline in a worker thread so this async FastAPI endpoint
-        # does not block the event loop while Tesseract is working.
-        ocr_result = await to_thread(
-            extract_signage_text_fast,
-            image_bytes,
-            max_workers=OCR_MAX_WORKERS,
+        original_ocr_text = await to_thread(
+            _extract_text_guarded, image_bytes, scan_type,
         )
 
-        original_ocr_text = ocr_result.text.strip()
+    except OCRBusyError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Another OCR request is still processing. Try again after it finishes.",
+        )
 
     except FileNotFoundError:
         raise HTTPException(
@@ -276,6 +320,7 @@ async def create_document(
         )
 
     except RuntimeError:
+        _OCR_LOG.exception("OCR processing failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="OCR processing failed.",
@@ -312,6 +357,7 @@ async def create_document(
 
     document = DocumentRecord(
         owner_user_id=current_user.id,
+        scan_type=scan_type,
         original_ocr_text=original_ocr_text,
         edited_ocr_text=original_ocr_text,
         image_stored=store_image,

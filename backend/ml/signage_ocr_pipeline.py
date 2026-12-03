@@ -387,6 +387,9 @@ def _run_tesseract_tsv(
     tessdata_dir: Path,
     language: str,
     psm: int,
+    *,
+    timeout_seconds: float | None = None,
+    thread_limit: int | None = None,
 ) -> Tuple[str, List[Tuple[str, float]]]:
     with tempfile.TemporaryDirectory(prefix="bisayaon_runtime_ocr_") as temp_string:
         temp_dir = Path(temp_string)
@@ -407,13 +410,24 @@ def _run_tesseract_tsv(
             "tsv",
         ]
 
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        env = None
+        if thread_limit is not None:
+            env = os.environ.copy()
+            env["OMP_THREAD_LIMIT"] = str(thread_limit)
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Tesseract timed out after {timeout_seconds}s: language={language}, psm={psm}"
+            ) from exc
 
         if result.returncode != 0:
             raise RuntimeError(
