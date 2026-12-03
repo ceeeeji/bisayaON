@@ -43,6 +43,7 @@ extension TextToolsApi on AuthService {
     int? documentId,
   }) async {
     _validateToolText(text, 20000);
+    _validateTranslationInput(text);
     if (!const ['en', 'ceb'].contains(sourceLanguage) ||
         !const ['en', 'ceb'].contains(targetLanguage) ||
         sourceLanguage == targetLanguage) {
@@ -84,6 +85,30 @@ extension TextToolsApi on AuthService {
     throw const AuthException(
       'The server returned an invalid translation. Please try again.',
     );
+  }
+
+  // Only reject clearly unusable input. Language/meaning detection belongs to
+  // the translation service so real names and short Cebuano signs still work.
+  void _validateTranslationInput(String text) {
+    final letters = RegExp(r'[A-Za-zÀ-ÖØ-öø-ÿ]').allMatches(text).length;
+    if (letters == 0) {
+      throw const AuthException(
+        'No words to translate. Check the text and try again.',
+      );
+    }
+    final characters = text
+        .trim()
+        .runes
+        .where(
+          (rune) => (rune >= 65 && rune <= 90) || (rune >= 97 && rune <= 122),
+        )
+        .map((rune) => String.fromCharCode(rune).toLowerCase())
+        .toList();
+    if (characters.length >= 6 && characters.toSet().length == 1) {
+      throw const AuthException(
+        'No readable words found. Check the text and try again.',
+      );
+    }
   }
 
   Future<Uint8List> generateSpeech(String text) async {

@@ -8,23 +8,32 @@ import 'otp_code_field.dart';
 import '../services/auth_service.dart';
 
 class EmailOtpDialog extends StatefulWidget {
-  const EmailOtpDialog._({required this.initial, required this.requestAgain});
+  const EmailOtpDialog._({
+    required this.initial,
+    required this.requestAgain,
+    required this.startSession,
+  });
   final OtpChallenge initial;
   final Future<OtpChallenge?> Function(OtpChallenge) requestAgain;
+  final bool startSession;
 
   static Future<bool?> show(
     BuildContext context,
     OtpChallenge challenge,
     Future<OtpChallenge?> Function(OtpChallenge) requestAgain, {
     bool overLogin = false,
+    bool startSession = true,
   }) => showDialog<bool>(
     context: context,
     barrierDismissible: false,
     barrierColor: overLogin
         ? Colors.transparent
         : Colors.black.withValues(alpha: 0.25),
-    builder: (_) =>
-        EmailOtpDialog._(initial: challenge, requestAgain: requestAgain),
+    builder: (_) => EmailOtpDialog._(
+      initial: challenge,
+      requestAgain: requestAgain,
+      startSession: startSession,
+    ),
   );
 
   @override
@@ -81,7 +90,11 @@ class _EmailOtpDialogState extends State<EmailOtpDialog> {
         }
         // Login can return a session if verification completed elsewhere.
       } else {
-        await AuthService.instance.verifyOtp(_challenge, _code.text);
+        await AuthService.instance.verifyOtp(
+          _challenge,
+          _code.text,
+          startSession: widget.startSession,
+        );
       }
       if (mounted) Navigator.of(context).pop(true);
     } on AuthException catch (error) {

@@ -52,25 +52,29 @@ class _RegisterScreenState extends State<RegisterScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'bisayaON · Draft for the web prototype',
+                  'How bisayaON handles your information',
                   style: TextStyle(color: AppTheme.textSecondary),
                 ),
                 Divider(height: 32),
                 _PolicySection(
                   'Account information',
-                  'When you register, bisayaON stores your username, email address, a password hash, and the time you accept this policy.',
+                  'We keep your username, email address, password hash, and the date you accept this notice to provide and protect your account. Your password is not stored in plain text.',
                 ),
                 _PolicySection(
                   'How we use this information',
-                  'We use these details to create your account and check your credentials when you sign in. We email a verification code when you register and when you return after at least 31 days since your last login.',
+                  'We use your details to sign you in, send verification and password-reset codes, and maintain account security. Administrator activity logs record account and security actions.',
                 ),
                 _PolicySection(
                   'Images and document history',
-                  'Selecting an image previews it in this tab. Extract Text sends the original image for OCR and saves the text and document details in your history. Saving the original image is optional and off by default. You can delete the record and any saved image from Document History.',
+                  'An image you select stays on your device until you scan it. Scanning sends it to the server and saves the extracted text and scan details in your history. You can choose whether to keep the original image. You can delete a history entry and any image stored with it.',
                 ),
                 _PolicySection(
-                  'About this draft',
-                  'Before public release, this policy will need contact details for the data controller, retention periods, information about service providers, and instructions for requesting access or deletion.',
+                  'Translation and speech',
+                  'Translation text is processed through our translation provider, Google Gemini. You can choose whether to save translations to your history. Speech is generated when you request it and is not stored as an audio file in your account.',
+                ),
+                _PolicySection(
+                  'Your choices',
+                  'You can hide Document History, turn off optional image and translation saving, delete individual saved items, or permanently delete your account from the Account page. Hiding history does not delete its records. Account deletion removes your saved content; activity events may remain without a link to your account. For access or correction of account information, contact the bisayaON project team.',
                 ),
               ],
             ),
@@ -84,6 +88,33 @@ class _RegisterScreenState extends State<RegisterScreen> {
         );
       },
     );
+  }
+
+  Future<void> _showRegistrationSuccess() async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Account verified'),
+        content: TweenAnimationBuilder<double>(
+          tween: Tween(begin: 4, end: 0),
+          duration: const Duration(seconds: 4),
+          builder: (context, remaining, child) => Text(
+            'Your account is ready. Returning to the landing page in ${remaining.ceil()}…',
+          ),
+          onEnd: () {
+            if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Go to landing page'),
+          ),
+        ],
+      ),
+    );
+    if (mounted) Navigator.of(context).pop();
   }
 
   Future<void> _submit() async {
@@ -106,17 +137,17 @@ class _RegisterScreenState extends State<RegisterScreen> {
       final verified = await EmailOtpDialog.show(
         context,
         challenge,
-        (current) =>
-            AuthService.instance.requestOtpAgain(current, email, password),
+        (current) => AuthService.instance.requestOtpAgain(
+          current,
+          email,
+          password,
+          startSession: false,
+        ),
+        startSession: false,
       );
       if (!mounted) return;
-      if (verified == true && AuthService.instance.isSignedIn) {
-        Navigator.of(context)
-            .pushNamedAndRemoveUntil('/dashboard', (_) => false);
-      } else {
-        // The account already exists. Login can resume its registration challenge.
-        widget.onLogin();
-      }
+      // Verification creates the account, then sign-in remains an explicit step.
+      if (verified == true) await _showRegistrationSuccess();
     } on AuthException catch (error) {
       if (mounted) setState(() => _errorMessage = error.message);
     } catch (_) {

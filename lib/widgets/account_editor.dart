@@ -15,9 +15,12 @@ class _AccountEditorState extends State<AccountEditor> {
   final _currentPassword = TextEditingController();
   final _newPassword = TextEditingController();
   final _confirmPassword = TextEditingController();
+  final _deletePassword = TextEditingController();
   bool _savingPassword = false;
+  bool _deletingAccount = false;
   bool _showPasswords = false;
   String? _passwordMessage;
+  String? _deleteMessage;
   bool _passwordFailed = false;
 
   @override
@@ -25,7 +28,90 @@ class _AccountEditorState extends State<AccountEditor> {
     _currentPassword.dispose();
     _newPassword.dispose();
     _confirmPassword.dispose();
+    _deletePassword.dispose();
     super.dispose();
+  }
+
+  Future<void> _deleteAccount() async {
+    if (_deletingAccount) return;
+    _deletePassword.clear();
+    var showPassword = false;
+    final password = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, refresh) => AlertDialog(
+          title: const Text('Delete your account?'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'This permanently removes your account, scan history, saved translations, and stored images. This cannot be undone.',
+                ),
+                const SizedBox(height: 18),
+                TextField(
+                  controller: _deletePassword,
+                  obscureText: !showPassword,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  onChanged: (_) => refresh(() {}),
+                  decoration: InputDecoration(
+                    labelText: 'Current password',
+                    suffixIcon: IconButton(
+                      tooltip: showPassword ? 'Hide password' : 'Show password',
+                      onPressed: () => refresh(
+                        () => showPassword = !showPassword,
+                      ),
+                      icon: Icon(
+                        showPassword
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(dialogContext).colorScheme.error,
+                foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+              ),
+              onPressed: _deletePassword.text.isEmpty
+                  ? null
+                  : () => Navigator.pop(dialogContext, _deletePassword.text),
+              child: const Text('Delete account'),
+            ),
+          ],
+        ),
+      ),
+    );
+    _deletePassword.clear();
+    if (!mounted || password == null) return;
+    setState(() {
+      _deletingAccount = true;
+      _deleteMessage = null;
+    });
+    try {
+      await AuthService.instance.deleteOwnAccount(password);
+    } on AuthException catch (error) {
+      if (mounted) setState(() => _deleteMessage = error.message);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _deleteMessage =
+            'Could not delete your account. Please try again.');
+      }
+    } finally {
+      if (mounted) setState(() => _deletingAccount = false);
+    }
   }
 
   Future<void> _savePassword() async {
@@ -280,6 +366,30 @@ class _AccountEditorState extends State<AccountEditor> {
             ),
           ),
         ),
+        if (widget.user.role == 'user') ...[
+          const SizedBox(height: 24),
+          _panel(
+            icon: Icons.person_remove_outlined,
+            title: 'Delete account',
+            description: 'Permanently delete your account and its saved content.',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _message(_deleteMessage, true),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: OutlinedButton.icon(
+                    onPressed: _deletingAccount ? null : _deleteAccount,
+                    icon: const Icon(Icons.delete_outline),
+                    label: Text(
+                      _deletingAccount ? 'Deleting…' : 'Delete my account',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }

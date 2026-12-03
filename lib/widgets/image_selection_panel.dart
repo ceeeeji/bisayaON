@@ -4,6 +4,12 @@ import 'dart:ui' as ui;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
+import 'package:flutter/services.dart';
+
+import '../platform/scan_camera.dart';
+import 'scan_crop_dialog.dart';
 
 class SelectedScanImage {
   const SelectedScanImage({required this.name, required this.bytes});
@@ -19,11 +25,13 @@ class ImageSelectionPanel extends StatefulWidget {
     required this.locked,
     required this.onExtract,
     required this.extracting,
+    this.scanTypeSelector,
   });
   final bool locked, extracting;
   final VoidCallback? onExtract;
   final SelectedScanImage? value;
   final ValueChanged<SelectedScanImage?> onChanged;
+  final Widget? scanTypeSelector;
 
   @override
   State<ImageSelectionPanel> createState() => _ImageSelectionPanelState();
@@ -44,6 +52,42 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
   bool _busy = false;
   bool _dragging = false;
   String? _error;
+
+  Future<void> _takePhoto() async {
+    if (_busy || widget.locked) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final bytes = await captureScanPhoto();
+      if (bytes != null && mounted) {
+        await _readBytes(
+          'photo_${DateTime.now().millisecondsSinceEpoch}.jpg',
+          bytes,
+        );
+      }
+    } on PlatformException catch (error) {
+      if (mounted)
+        setState(
+          () => _error = switch (error.code) {
+            'camera_denied' => 'Camera access was denied. Allow it in device settings or upload an image.',
+            'camera_unavailable' =>
+              'Camera is unavailable. You can upload an image instead.',
+            'image_too_large' =>
+              'This photo is too large. Choose a smaller image.',
+            _ => 'Could not take a photo. Please try again.',
+          },
+        );
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } catch (_) {
+      if (mounted)
+        setState(() => _error = 'Could not take a photo. Please try again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _choose() async {
     if (_busy || widget.locked) return;
@@ -126,11 +170,16 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
       throw const FormatException('Choose an image smaller than 10 MB.');
     }
     final bytes = await file.readAsBytes();
-    if (bytes.isEmpty ||
-        bytes.length > _maxBytes ||
-        !_hasImageSignature(bytes)) {
+    await _readBytes(file.name, bytes);
+  }
+
+  Future<void> _readBytes(String name, Uint8List bytes) async {
+    if (bytes.length > _maxBytes) {
+      throw const FormatException('Choose an image smaller than 10 MB.');
+    }
+    if (bytes.isEmpty || !_hasImageSignature(bytes)) {
       throw const FormatException(
-        'This file is not a supported image, or exceeds 10 MB.',
+        'This image could not be opened. Choose a JPG, PNG or WebP image.',
       );
     }
     ui.Codec? codec;
@@ -138,7 +187,13 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
     try {
       // Flutter Web cannot read width/height from an encoded ImageDescriptor.
       // Decode through the supported codec API, then inspect the actual image.
-      codec = await ui.instantiateImageCodec(bytes);
+      try {
+        codec = await ui.instantiateImageCodec(bytes);
+      } catch (_) {
+        throw const FormatException(
+          'This image appears damaged. Try another image.',
+        );
+      }
       final frame = await codec.getNextFrame();
       decodedImage = frame.image;
       if (decodedImage.width <= 0 ||
@@ -153,7 +208,7 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
       codec?.dispose();
     }
     if (!mounted || widget.locked) return;
-    widget.onChanged(SelectedScanImage(name: file.name, bytes: bytes));
+    widget.onChanged(SelectedScanImage(name: name, bytes: bytes));
   }
 
   Future<void> _inspect(SelectedScanImage image) async {
@@ -236,11 +291,11 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
           ],
         ),
         const SizedBox(height: 12),
-        Text(
-          'Upload a sign or printed page to extract its text.',
-          style: TextStyle(color: scheme.onSurfaceVariant, height: 1.6),
-        ),
-        const SizedBox(height: 24),
+        if (widget.scanTypeSelector != null) ...[
+          widget.scanTypeSelector!,
+          const SizedBox(height: 16),
+        ],
+        const SizedBox(height: 8),
         DropTarget(
           enable: !_busy && !widget.locked,
           onDragEntered: (_) => setState(() => _dragging = true),
@@ -362,6 +417,27 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
                     : () => _inspect(selected),
               ),
               IconButton(
+                tooltip: 'Crop image',
+                icon: const Icon(Icons.crop_rounded),
+                onPressed: _busy || widget.locked
+                    ? null
+                    : () async {
+                        final bytes = await showDialog<Uint8List>(
+                          context: context,
+                          builder: (_) => ScanCropDialog(bytes: selected.bytes),
+                        );
+                        if (bytes != null && mounted && !widget.locked) {
+                          widget.onChanged(
+                            SelectedScanImage(
+                              name:
+                                  '${selected.name.replaceFirst(RegExp(r'\.[^.]+$'), '')}_crop.png',
+                              bytes: bytes,
+                            ),
+                          );
+                        }
+                      },
+              ),
+              IconButton(
                 tooltip: 'Remove image',
                 onPressed: _busy || widget.locked
                     ? null
@@ -384,6 +460,15 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
           icon: const Icon(Icons.upload_outlined),
           label: Text(selected == null ? 'Upload Image' : 'Replace Image'),
         ),
+        if (cameraCaptureAvailable &&
+            defaultTargetPlatform == TargetPlatform.android) ...[
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: _busy || widget.locked ? null : _takePhoto,
+            icon: const Icon(Icons.camera_alt_outlined),
+            label: const Text('Take photo'),
+          ),
+        ],
         const SizedBox(height: 12),
         FilledButton.icon(
           onPressed: selected == null || _busy || widget.locked

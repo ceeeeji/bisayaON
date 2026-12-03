@@ -4,7 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ChangeNotifier, visibleForTesting;
 import 'package:http/http.dart' as http;
-import 'package:web/web.dart' as web;
+
+import 'session_store.dart' as session;
 
 part 'document_api.dart';
 part 'text_tools_api.dart';
@@ -118,7 +119,7 @@ class AuthService extends ChangeNotifier {
 
   void _removeSavedSession() {
     try {
-      web.window.sessionStorage.removeItem(_storageKey);
+      session.removeSession(_storageKey);
     } catch (_) {
       // Storage may be disabled. Always clear the in-memory session too.
     }
@@ -126,7 +127,7 @@ class AuthService extends ChangeNotifier {
 
   void _saveSession(String token, DateTime expiresAt) {
     try {
-      web.window.sessionStorage.setItem(
+      session.writeSession(
         _storageKey,
         jsonEncode({
           'token': token,
@@ -152,7 +153,7 @@ class AuthService extends ChangeNotifier {
     try {
       String? saved;
       try {
-        saved = web.window.sessionStorage.getItem(_storageKey);
+        saved = session.readSession(_storageKey);
       } catch (_) {
         // With no accessible session, leave registration/login available.
         return;
@@ -332,17 +333,24 @@ class AuthService extends ChangeNotifier {
   Future<OtpChallenge?> requestOtpAgain(
     OtpChallenge current,
     String identifier,
-    String password,
-  ) {
+    String password, {
+    bool startSession = true,
+  }) {
     _checkGeneration(current._generation);
-    return _login(identifier, password, current._generation);
+    return _login(
+      identifier,
+      password,
+      current._generation,
+      startSession: startSession,
+    );
   }
 
   Future<OtpChallenge?> _login(
     String email,
     String password,
-    int generation,
-  ) async {
+    int generation, {
+    bool startSession = true,
+  }) async {
     final requestedAt = DateTime.now();
     final data = await _request(
       '/api/auth/login',
@@ -352,18 +360,42 @@ class AuthService extends ChangeNotifier {
     if (data['verification_required'] == true) {
       return OtpChallenge._parse(data, generation, DateTime.now());
     }
-    await _acceptSession(data, requestedAt, generation);
+    if (startSession) {
+      await _acceptSession(data, requestedAt, generation);
+    } else {
+      _validateTokenResponse(data);
+    }
     return null;
   }
 
-  Future<void> verifyOtp(OtpChallenge challenge, String code) async {
+  Future<void> verifyOtp(
+    OtpChallenge challenge,
+    String code, {
+    bool startSession = true,
+  }) async {
     _checkGeneration(challenge._generation);
     final started = DateTime.now();
     final data = await _request(
       '/api/auth/verify-otp',
       body: {'challenge_id': challenge.id, 'otp': code},
     );
-    await _acceptSession(data, started, challenge._generation);
+    if (startSession) {
+      await _acceptSession(data, started, challenge._generation);
+    } else {
+      _checkGeneration(challenge._generation);
+      _validateTokenResponse(data);
+    }
+  }
+
+  void _validateTokenResponse(Map<String, dynamic> data) {
+    if (data['access_token'] is! String ||
+        (data['access_token'] as String).isEmpty ||
+        data['expires_in'] is! int ||
+        (data['expires_in'] as int) <= 0) {
+      throw const AuthException(
+        'The server returned an invalid verification response.',
+      );
+    }
   }
 
   Future<void> _acceptSession(
@@ -427,9 +459,23 @@ class AuthService extends ChangeNotifier {
       if (response.statusCode >= 200 && response.statusCode < 300) {
         return response;
       }
+      if (response.statusCode >= 500) {
+        throw AuthException(
+          'This service is temporarily unavailable. Please try again.',
+          statusCode: response.statusCode,
+        );
+      }
       String? message;
       try {
         final data = jsonDecode(utf8.decode(response.bodyBytes));
+        if (request.url.path == '/api/translations' &&
+            data is Map &&
+            data['error_code'] == 'untranslatable_text') {
+          throw AuthException(
+            'No readable words to translate. Check the text and try again.',
+            statusCode: response.statusCode,
+          );
+        }
         final detail = data is Map ? data['detail'] : null;
         if (detail is String) message = detail;
         if (detail is List) {

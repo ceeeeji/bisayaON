@@ -119,6 +119,19 @@ extension ExpansionApi on AuthService {
     );
   }
 
+  Future<void> adminDeleteUser(int id) async {
+    await _expansionRequest('DELETE', '/api/admin/users/$id');
+  }
+
+  Future<void> deleteOwnAccount(String currentPassword) async {
+    await _expansionRequest(
+      'DELETE',
+      '/api/account',
+      body: {'current_password': currentPassword},
+    );
+    logout();
+  }
+
   Future<List<Map<String, dynamic>>> adminLogs(
     Map<String, String> query,
   ) async => (await _expansionRequest(

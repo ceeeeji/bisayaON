@@ -1,13 +1,13 @@
-import 'dart:js_interop';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:web/web.dart' as web;
 
 import '../theme/app_theme.dart';
 import '../widgets/reader_surface.dart';
 import '../widgets/workspace_ui.dart';
 import '../services/auth_service.dart';
+import '../services/scan_settings_store.dart' as scanSettings;
+import '../widgets/unload_guard.dart';
 import '../widgets/account_editor.dart';
 import '../widgets/image_selection_panel.dart';
 import '../widgets/document_history_panel.dart';
@@ -17,6 +17,8 @@ import '../widgets/saved_translations_panel.dart';
 enum _Section { scanning, translation, history, settings, account }
 
 enum _ScanKind { signage, document }
+
+enum _ScanPhase { idle, ready, processing, success, noText, failed }
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({
@@ -133,11 +135,15 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
   String? _preferencesMessage;
   bool _saveTranslationHistory = false;
   bool _saveScanImages = false;
+  int _scanSettingsRevision = 0;
   bool _lastTranslationSaved = false;
   final _edited = TextEditingController();
   OcrDocument? _document;
   bool _working = false;
   bool _extracting = false;
+  _ScanPhase _scanPhase = _ScanPhase.idle;
+  bool _scanMessageIsError = false;
+  int _imageRevision = 0;
   bool _fromHistory = false;
   _ScanKind _scanKind = _ScanKind.signage;
   int _historyRevision = 0;
@@ -163,12 +169,7 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
   bool get _dirty => _document != null && _edited.text != _document!.editedText;
   bool _watchingUnload = false;
   bool _confirming = false;
-  late final JSFunction _beforeUnload = ((web.Event event) {
-    if (_dirty) {
-      event.preventDefault();
-      (event as web.BeforeUnloadEvent).returnValue = ' ';
-    }
-  }).toJS;
+  late final UnloadGuard _unloadGuard = UnloadGuard(() => _dirty);
 
   @override
   void initState() {
@@ -185,19 +186,27 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
   String get _scanSettingsKey =>
       'bisayaON.scan_settings.v1:${AuthService.baseUrl}:${widget.user.id}';
 
-  void _loadScanSettings() {
+  Future<void> _loadScanSettings() async {
+    final revision = _scanSettingsRevision;
     try {
-      _saveScanImages =
-          web.window.localStorage.getItem('$_scanSettingsKey.images') == 'true';
-      _saveTranslationHistory =
-          web.window.localStorage.getItem('$_scanSettingsKey.translations') ==
-          'true';
+      final images = await scanSettings.readScanSetting(
+        '$_scanSettingsKey.images',
+      );
+      final translations = await scanSettings.readScanSetting(
+        '$_scanSettingsKey.translations',
+      );
+      if (mounted && revision == _scanSettingsRevision)
+        setState(() {
+          _saveScanImages = images == 'true';
+          _saveTranslationHistory = translations == 'true';
+        });
     } catch (_) {
       // Browser storage can be unavailable in a private or restricted context.
     }
   }
 
   void _setScanSetting(String kind, bool value) {
+    _scanSettingsRevision++;
     setState(() {
       if (kind == 'images') {
         _saveScanImages = value;
@@ -206,7 +215,9 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
       }
     });
     try {
-      web.window.localStorage.setItem('$_scanSettingsKey.$kind', '$value');
+      scanSettings
+          .writeScanSetting('$_scanSettingsKey.$kind', '$value')
+          .catchError((Object _) {});
     } catch (_) {
       // The choice still applies for the current session.
     }
@@ -259,13 +270,12 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
       _translationVersion++;
       _translation = null;
       _translationError = null;
-      _documentTranslationVersion++;
-      _documentTranslation = null;
-      _documentTranslationError = null;
-      _speechVersion++;
-      _speechSource = null;
-      _speechBytes = null;
-      _speechError = null;
+      if (_speechSource == 'translation-result') {
+        _speechVersion++;
+        _speechSource = null;
+        _speechBytes = null;
+        _speechError = null;
+      }
     });
   }
 
@@ -297,6 +307,13 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
       if (mounted && version == _translationVersion) {
         setState(() => _translationError = error.message);
       }
+    } catch (_) {
+      if (mounted && version == _translationVersion) {
+        setState(
+          () => _translationError =
+              'Translation is unavailable right now. Please try again.',
+        );
+      }
     } finally {
       if (mounted) setState(() => _translating = false);
     }
@@ -320,6 +337,13 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     } on AuthException catch (error) {
       if (mounted && version == _speechVersion) {
         setState(() => _speechError = error.message);
+      }
+    } catch (_) {
+      if (mounted && version == _speechVersion) {
+        setState(
+          () => _speechError =
+              'Speech is unavailable right now. Please try again.',
+        );
       }
     } finally {
       if (mounted) setState(() => _generatingSpeech = false);
@@ -350,8 +374,8 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     try {
       final result = await AuthService.instance.translateText(
         text: text,
-        sourceLanguage: _cebuanoToEnglish ? 'ceb' : 'en',
-        targetLanguage: _cebuanoToEnglish ? 'en' : 'ceb',
+        sourceLanguage: 'en',
+        targetLanguage: 'ceb',
         saveHistory: _saveTranslationHistory,
         documentId: _saveTranslationHistory ? current.id : null,
       );
@@ -364,6 +388,13 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     } on AuthException catch (error) {
       if (mounted && version == _documentTranslationVersion) {
         setState(() => _documentTranslationError = error.message);
+      }
+    } catch (_) {
+      if (mounted && version == _documentTranslationVersion) {
+        setState(
+          () => _documentTranslationError =
+              'Translation is unavailable right now. Please try again.',
+        );
       }
     } finally {
       if (mounted) setState(() => _documentTranslating = false);
@@ -379,9 +410,9 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     if (_dirty == _watchingUnload) return;
     _watchingUnload = _dirty;
     if (_watchingUnload) {
-      web.window.addEventListener('beforeunload', _beforeUnload);
+      _unloadGuard.start();
     } else {
-      web.window.removeEventListener('beforeunload', _beforeUnload);
+      _unloadGuard.stop();
     }
   }
 
@@ -396,6 +427,9 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     _speechBytes = null;
     _selectedImage = null;
     _scanMessage = null;
+    _scanPhase = _ScanPhase.idle;
+    _scanMessageIsError = false;
+    _imageRevision++;
     _edited.clear();
     _syncUnloadGuard();
   }
@@ -404,8 +438,7 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
 
   @override
   void dispose() {
-    if (_watchingUnload)
-      web.window.removeEventListener('beforeunload', _beforeUnload);
+    if (_watchingUnload) _unloadGuard.stop();
     _edited.removeListener(_syncUnloadGuard);
     _edited.dispose();
     _translationInput.removeListener(_translationChanged);
@@ -877,6 +910,9 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
       return;
     setState(() {
       _selectedImage = image;
+      _imageRevision++;
+      _scanPhase = image == null ? _ScanPhase.idle : _ScanPhase.ready;
+      _scanMessageIsError = false;
       _fromHistory = false;
       _document = null;
       _documentTranslationVersion++;
@@ -890,34 +926,71 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     });
   }
 
+  Future<void> _selectScanKind(_ScanKind kind) async {
+    if (_scanKind == kind ||
+        _working ||
+        _documentTranslating ||
+        !await _allowDiscard() ||
+        !mounted)
+      return;
+    setState(() {
+      _scanKind = kind;
+      _imageRevision++;
+      _scanPhase = _selectedImage == null ? _ScanPhase.idle : _ScanPhase.ready;
+      _document = null;
+      _fromHistory = false;
+      _documentTranslationVersion++;
+      _documentTranslation = null;
+      _documentTranslationError = null;
+      _speechVersion++;
+      _speechSource = null;
+      _speechBytes = null;
+      _speechError = null;
+      _scanMessage = null;
+      _scanMessageIsError = false;
+      _edited.clear();
+    });
+  }
+
   Future<void> _extract() async {
     final image = _selectedImage;
     if (_working || image == null || _document != null) return;
+    final revision = _imageRevision;
+    final requestedKind = _scanKind;
     OcrDocument? scanned;
     setState(() {
       _working = true;
       _extracting = true;
+      _scanPhase = _ScanPhase.processing;
       _scanMessage = null;
+      _scanMessageIsError = false;
     });
     try {
       final result = await AuthService.instance.extractDocument(
         image.name,
         image.bytes,
         storeImage: _saveScanImages,
-        scanType: _scanKind.name,
+        scanType: requestedKind.name,
       );
-      if (!mounted) return;
-      scanned = result;
+      if (!mounted || revision != _imageRevision || requestedKind != _scanKind)
+        return;
       setState(() {
         _document = result;
         _edited.text = result.editedText;
         _historyRevision++;
-        _scanMessage = result.imageStored
-            ? 'Text and original image saved to history.'
-            : 'Text saved to history. The original image was not stored.';
+        _scanPhase = result.editedText.trim().isEmpty
+            ? _ScanPhase.noText
+            : _ScanPhase.success;
+        _scanMessage = null;
       });
+      if (_scanPhase == _ScanPhase.success) scanned = result;
     } catch (error) {
-      if (mounted) setState(() => _scanMessage = documentError(error));
+      if (mounted && revision == _imageRevision)
+        setState(() {
+          _scanPhase = _ScanPhase.failed;
+          _scanMessageIsError = true;
+          _scanMessage = _scanFailure(error);
+        });
     } finally {
       if (mounted)
         setState(() {
@@ -928,6 +1001,25 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
     if (scanned != null && mounted && _document?.id == scanned.id) {
       await _translateDocument(scanned);
     }
+  }
+
+  String _scanFailure(Object error) {
+    if (error is AuthException) {
+      if (error.statusCode == 413)
+        return 'This image is too large. Choose a smaller one.';
+      if (error.statusCode == 415 || error.statusCode == 400) {
+        return 'This image could not be read. Try another JPG, PNG or WebP image.';
+      }
+      if (error.statusCode == 422)
+        return 'This image could not be processed. Try another image.';
+      if (error.statusCode == 429)
+        return 'Too many requests. Wait a moment and try again.';
+      if (error.statusCode != null && error.statusCode! >= 500) {
+        return 'Scanning is temporarily unavailable. Please try again.';
+      }
+      return error.message;
+    }
+    return 'We could not scan this image. Please try again.';
   }
 
   Future<void> _saveEdits() async {
@@ -949,10 +1041,15 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
         _edited.text = updated.editedText;
         _syncUnloadGuard();
         _scanMessage = 'Corrections saved.';
+        _scanMessageIsError = false;
         _historyRevision++;
       });
     } catch (error) {
-      if (mounted) setState(() => _scanMessage = documentError(error));
+      if (mounted)
+        setState(() {
+          _scanMessage = documentError(error);
+          _scanMessageIsError = true;
+        });
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -1106,38 +1203,54 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
       children: [
         _PanelHeading(icon: Icons.edit_note_outlined, title: 'Extracted text'),
         const SizedBox(height: 18),
-        if (record == null)
+        if (record == null || _scanPhase == _ScanPhase.noText && !_fromHistory)
           _ReadingPlaceholder(
-            icon: _selectedImage == null
+            icon: _scanPhase == _ScanPhase.noText
+                ? Icons.search_off_outlined
+                : _scanPhase == _ScanPhase.failed
+                ? Icons.error_outline
+                : _selectedImage == null
                 ? Icons.text_snippet_outlined
                 : Icons.image_outlined,
-            title: _extracting
+            title: _scanPhase == _ScanPhase.noText
+                ? 'No text detected'
+                : _scanPhase == _ScanPhase.failed
+                ? 'Scan unsuccessful'
+                : _extracting
                 ? 'Reading your image…'
                 : _selectedImage == null
                 ? 'Waiting for an image'
                 : 'Image selected',
-            description: _selectedImage == null
+            description: _scanPhase == _ScanPhase.noText
+                ? 'Try another image or switch the scanning mode.'
+                : _scanPhase == _ScanPhase.failed
+                ? 'Your image is still here. You can try again.'
+                : _selectedImage == null
                 ? 'Choose a sign or document to preview it here.'
-                : 'Extract Text reads the image and saves its text to your history.',
+                : 'Ready to scan.',
           )
         else ...[
-          TextField(
-            controller: _edited,
-            readOnly: _working,
-            minLines: 4,
-            maxLines: 12,
-            decoration: const InputDecoration(
-              labelText: 'Editable OCR text',
-              alignLabelWithHint: true,
+          if (_edited.text.runes.length > 180 ||
+              record.originalText.runes.length > 180)
+            _longTextPreview(record)
+          else
+            TextField(
+              controller: _edited,
+              readOnly: _working,
+              minLines: 4,
+              maxLines: 12,
+              decoration: const InputDecoration(
+                labelText: 'Extracted text',
+                alignLabelWithHint: true,
+              ),
+              style: AppTheme.documentTextStyle.copyWith(
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
+              onChanged: (_) {
+                _onEditedTextChanged();
+                setState(() => _scanMessage = null);
+              },
             ),
-            style: AppTheme.documentTextStyle.copyWith(
-              color: Theme.of(context).colorScheme.onSurface,
-            ),
-            onChanged: (_) {
-              _onEditedTextChanged();
-              setState(() => _scanMessage = null);
-            },
-          ),
           const SizedBox(height: 12),
           FilledButton.icon(
             onPressed: _working || _edited.text == record.editedText
@@ -1146,24 +1259,225 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
             icon: const Icon(Icons.save_outlined),
             label: const Text('Save corrections'),
           ),
-          ExpansionTile(
-            title: const Text('Original OCR text'),
-            children: [
-              Align(
-                alignment: Alignment.centerLeft,
-                child: SelectableText(record.originalText),
+          if (_edited.text.runes.length <= 180 &&
+              record.originalText.runes.length <= 180)
+            ExpansionTile(
+              title: const Text('Original scan text'),
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SelectableText(record.originalText),
+                ),
+              ],
+            ),
+          for (final warning in record.scanWarnings)
+            if (_scanWarning(warning) case final String message)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: FeedbackBanner(message: message),
               ),
-            ],
-          ),
         ],
         if (_scanMessage != null)
           Padding(
             padding: const EdgeInsets.only(top: 12),
-            child: FeedbackBanner(message: _scanMessage!),
+            child: FeedbackBanner(
+              message: _scanMessage!,
+              error: _scanMessageIsError,
+            ),
+          ),
+        if (_scanPhase == _ScanPhase.failed &&
+            _selectedImage != null &&
+            !_working)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: OutlinedButton.icon(
+              onPressed: _extract,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Try again'),
+            ),
+          ),
+        if (_scanPhase == _ScanPhase.noText && !_fromHistory)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: OutlinedButton.icon(
+              onPressed: () => _selectImage(null),
+              icon: const Icon(Icons.add_photo_alternate_outlined),
+              label: const Text('Choose another image'),
+            ),
           ),
       ],
     ),
   );
+
+  Widget _longTextPreview(OcrDocument record) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.surfaceContainerHighest.withValues(alpha: 0.22),
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: _working ? null : () => _showFullText(record),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            border: Border.all(color: scheme.outlineVariant),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Extracted text',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  Icon(
+                    Icons.open_in_full_rounded,
+                    size: 18,
+                    color: scheme.primary,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                _edited.text,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: AppTheme.documentTextStyle.copyWith(
+                  color: scheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'View and edit full text',
+                style: TextStyle(
+                  color: scheme.primary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showFullText(OcrDocument record) => showDialog<void>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, refresh) => Dialog(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 760,
+            maxHeight: MediaQuery.sizeOf(dialogContext).height * .84,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Extracted text',
+                        style: Theme.of(dialogContext).textTheme.titleLarge,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.pop(dialogContext),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextField(
+                          controller: _edited,
+                          minLines: 10,
+                          maxLines: null,
+                          readOnly: _working,
+                          decoration: const InputDecoration(
+                            alignLabelWithHint: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          style: AppTheme.documentTextStyle.copyWith(
+                            color: Theme.of(dialogContext)
+                                .colorScheme
+                                .onSurface,
+                          ),
+                          onChanged: (_) {
+                            _onEditedTextChanged();
+                            setState(() => _scanMessage = null);
+                            refresh(() {});
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        ExpansionTile(
+                          title: const Text('Original scan text'),
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: SelectableText(record.originalText),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      child: const Text('Done'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      onPressed:
+                          _working ||
+                              _document?.id != record.id ||
+                              _edited.text == _document?.editedText
+                          ? null
+                          : () async {
+                              refresh(() {});
+                              await _saveEdits();
+                              if (dialogContext.mounted) refresh(() {});
+                            },
+                      icon: const Icon(Icons.save_outlined),
+                      label: Text(_working ? 'Saving…' : 'Save corrections'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  String? _scanWarning(String code) => switch (code) {
+    'blurry_image' ||
+    'unclear_image' => 'This image may be unclear. Check the extracted text.',
+    'low_confidence' => 'Some words may need a closer look.',
+    'possible_mode_mismatch' =>
+      'This image may work better with the other scanning mode.',
+    _ => null,
+  };
 
   Widget _buildDocumentTools(OcrDocument? record) {
     final source = record == null ? null : 'document-${record.id}';
@@ -1176,30 +1490,6 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const _PanelHeading(icon: Icons.translate, title: 'Translation'),
-              const SizedBox(height: 8),
-              Text(
-                'A translation appears here after scanning. Correct the OCR text and translate again if needed.',
-                style: Theme.of(context).textTheme.bodyMedium,
-              ),
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(
-                    _cebuanoToEnglish
-                        ? 'Cebuano to English'
-                        : 'English to Cebuano',
-                  ),
-                  IconButton(
-                    tooltip: 'Swap translation languages',
-                    icon: const Icon(Icons.swap_horiz),
-                    onPressed: _documentTranslating
-                        ? null
-                        : () => _setTranslationDirection(!_cebuanoToEnglish),
-                  ),
-                ],
-              ),
               const SizedBox(height: 12),
               if (_documentTranslating) ...[
                 const LinearProgressIndicator(),
@@ -1208,12 +1498,16 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
               ] else if (result == null)
                 _ReadingPlaceholder(
                   icon: Icons.translate,
-                  title: record == null
+                  title: _scanPhase == _ScanPhase.noText && !_fromHistory
+                      ? 'No translation yet'
+                      : record == null
                       ? 'Waiting for a scan'
                       : 'Translation not available yet',
-                  description: record == null
+                  description: _scanPhase == _ScanPhase.noText && !_fromHistory
+                      ? 'Try another image to get a translation.'
+                      : record == null
                       ? 'Choose an image and extract its text to translate it.'
-                      : 'Translate again after correcting the text or changing direction.',
+                      : 'Try translating again.',
                 )
               else ...[
                 Text(
@@ -1269,13 +1563,18 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
                 icon: Icons.volume_up_outlined,
                 title: 'Text-to-Speech',
               ),
-              const SizedBox(height: 8),
-              const Text(
-                'Choose Cebuano text to hear. Audio plays only when you press play.',
-              ),
               const SizedBox(height: 14),
-              if (record == null)
-                const Text('Scan an image to enable Cebuano speech.')
+              if (record == null ||
+                  _scanPhase == _ScanPhase.noText && !_fromHistory)
+                _ReadingPlaceholder(
+                  icon: Icons.volume_up_outlined,
+                  title: _scanPhase == _ScanPhase.noText && !_fromHistory
+                      ? 'No text to read aloud'
+                      : 'Waiting for a scan',
+                  description: _scanPhase == _ScanPhase.noText && !_fromHistory
+                      ? 'Try another image to listen to its text.'
+                      : 'Choose an image and extract its text to listen.',
+                )
               else ...[
                 Wrap(
                   spacing: 10,
@@ -1324,11 +1623,6 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
       if (_speechError != null) _toolError(_speechError!),
       if (_speechBytes != null) ...[
         const SizedBox(height: 16),
-        Text(
-          'Audio ready — press play when you are ready.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-        const SizedBox(height: 8),
         SpeechAudioPlayer(bytes: _speechBytes!),
       ],
     ],
@@ -1596,7 +1890,7 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
                     ),
                     SizedBox(height: 8),
                     Text(
-                      'Save preferences to use this direction when you sign in again.',
+                      'Used when you open Translation.',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                         fontSize: 13,
@@ -1640,7 +1934,7 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
                     ),
                     SizedBox(height: 8),
                     Text(
-                      'Save preferences to keep your appearance across sessions.',
+                      'Choose the look that works for you.',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                         fontSize: 13,
@@ -1676,7 +1970,7 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
                     ),
                     SizedBox(height: 8),
                     Text(
-                      'This controls history visibility, not storage. Extracting text always saves a document with the current backend.',
+                      'Choose whether Document History appears in your workspace.',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                         fontSize: 13,
@@ -1700,7 +1994,7 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Keep original scan images'),
                       subtitle: const Text(
-                        'Off by default. OCR text and metadata are still saved by the backend.',
+                        'Keep the original image alongside your scan.',
                       ),
                       value: _saveScanImages,
                       onChanged: (value) => _setScanSetting('images', value),
@@ -1709,16 +2003,11 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Save translations to history'),
                       subtitle: const Text(
-                        'Off by default. Applies to scans and the Translation page.',
+                        'Find your past translations later.',
                       ),
                       value: _saveTranslationHistory,
                       onChanged: (value) =>
                           _setScanSetting('translations', value),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'These choices are saved on this browser for your account.',
-                      style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ],
                 ),
@@ -1878,53 +2167,109 @@ class _DashboardWorkspaceState extends State<_DashboardWorkspace> {
 
   Widget _buildImagePanel() {
     return _WorkspacePanel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            'What are you scanning?',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            children: [
-              ChoiceChip(
-                avatar: const Icon(Icons.signpost_outlined, size: 18),
-                label: const Text('Signage'),
-                selected: _scanKind == _ScanKind.signage,
-                onSelected: _working || _document != null
-                    ? null
-                    : (_) => setState(() => _scanKind = _ScanKind.signage),
-              ),
-              ChoiceChip(
-                avatar: const Icon(Icons.description_outlined, size: 18),
-                label: const Text('Document'),
-                selected: _scanKind == _ScanKind.document,
-                onSelected: _working || _document != null
-                    ? null
-                    : (_) => setState(() => _scanKind = _ScanKind.document),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(
-            _scanKind == _ScanKind.signage
-                ? 'For signs, notices and labels.'
-                : 'For printed pages and longer passages.',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          const SizedBox(height: 18),
-          ImageSelectionPanel(
-            value: _selectedImage,
-            onChanged: _selectImage,
-            locked: _working,
-            extracting: _extracting,
-            onExtract: _document == null ? _extract : null,
-          ),
-        ],
+      child: ImageSelectionPanel(
+        value: _selectedImage,
+        onChanged: _selectImage,
+        locked: _working || _documentTranslating,
+        extracting: _extracting,
+        onExtract: _document == null ? _extract : null,
+        scanTypeSelector: _scanTypeSelector(),
       ),
+    );
+  }
+
+  Widget _scanTypeSelector() {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'What are you scanning?',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const SizedBox(height: 10),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final segmentWidth = (constraints.maxWidth - 6) / 2;
+            return Container(
+              height: 48,
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+                border: Border.all(color: scheme.outline),
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: Stack(
+                children: [
+                  AnimatedPositioned(
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    left: _scanKind == _ScanKind.signage ? 0 : segmentWidth,
+                    width: segmentWidth,
+                    top: 0,
+                    bottom: 0,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: scheme.primary,
+                        borderRadius: BorderRadius.circular(21),
+                      ),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      for (final kind in _ScanKind.values)
+                        Expanded(
+                          child: Semantics(
+                            selected: kind == _scanKind,
+                            button: true,
+                            child: InkWell(
+                              onTap: _working || _documentTranslating
+                                  ? null
+                                  : () => _selectScanKind(kind),
+                              borderRadius: BorderRadius.circular(21),
+                              child: Center(
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      kind == _ScanKind.signage
+                                          ? Icons.signpost_outlined
+                                          : Icons.description_outlined,
+                                      size: 18,
+                                      color: kind == _scanKind
+                                          ? scheme.onPrimary
+                                          : scheme.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Flexible(
+                                      child: Text(
+                                        kind == _ScanKind.signage
+                                            ? 'Signage'
+                                            : 'Document',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          color: kind == _scanKind
+                                              ? scheme.onPrimary
+                                              : scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ],
     );
   }
 }

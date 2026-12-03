@@ -385,6 +385,7 @@ class _AdminRecordsState extends State<_AdminRecords> {
     'account_activation',
     'account_deactivation',
     'account_status_change',
+    'account_deletion',
   ];
   @override
   void initState() {
@@ -477,6 +478,69 @@ class _AdminRecordsState extends State<_AdminRecords> {
           _error = _errorText(e);
           _busy = false;
         });
+    }
+  }
+
+  Future<void> _deleteUser(Map<String, dynamic> row) async {
+    var acknowledged = false;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Delete account permanently?'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Delete ${row['username']} and their saved scans and translations? This cannot be undone.',
+                ),
+                const SizedBox(height: 12),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: acknowledged,
+                  onChanged: (value) =>
+                      refresh(() => acknowledged = value ?? false),
+                  title: const Text('I understand this is permanent'),
+                  controlAffinity: ListTileControlAffinity.leading,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.onError,
+              ),
+              onPressed: acknowledged ? () => Navigator.pop(ctx, true) : null,
+              child: const Text('Delete account'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirm != true || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await AuthService.instance.adminDeleteUser(row['id'] as int);
+      if (mounted) await _load(reset: true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = _errorText(e);
+          _busy = false;
+        });
+      }
     }
   }
 
@@ -600,20 +664,30 @@ class _AdminRecordsState extends State<_AdminRecords> {
               const SizedBox(height: 12),
               Align(
                 alignment: Alignment.centerRight,
-                child: OutlinedButton.icon(
-                  onPressed: _busy ? null : () => _changeStatus(row),
-                  style: active
-                      ? OutlinedButton.styleFrom(
-                          foregroundColor: theme.colorScheme.error,
-                        )
-                      : null,
-                  icon: Icon(
-                    active
-                        ? Icons.person_off_outlined
-                        : Icons.person_add_alt_outlined,
-                    size: 18,
-                  ),
-                  label: Text(active ? 'Deactivate' : 'Reactivate'),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : () => _changeStatus(row),
+                      icon: Icon(
+                        active
+                            ? Icons.person_off_outlined
+                            : Icons.person_add_alt_outlined,
+                        size: 18,
+                      ),
+                      label: Text(active ? 'Deactivate' : 'Reactivate'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : () => _deleteUser(row),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: theme.colorScheme.error,
+                      ),
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      label: const Text('Delete'),
+                    ),
+                  ],
                 ),
               ),
             ],

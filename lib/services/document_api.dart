@@ -7,6 +7,9 @@ class OcrDocument {
       scanType = data['scan_type'] as String?,
       originalText = data['original_ocr_text'] as String,
       editedText = data['edited_ocr_text'] as String,
+      scanWarnings = (data['ocr_warnings'] is List)
+          ? (data['ocr_warnings'] as List).whereType<String>().toList()
+          : const [],
       imageStored = data['image_stored'] as bool,
       filename = data['original_filename'] as String?,
       imageMimeType = data['image_mime_type'] as String?,
@@ -16,6 +19,9 @@ class OcrDocument {
   final int id, ownerId;
   final String? scanType;
   final String originalText, editedText;
+
+  /// Optional backend observations; absent in the current document contract.
+  final List<String> scanWarnings;
   final bool imageStored;
   final String? filename, imageMimeType;
   final DateTime createdAt, updatedAt;
@@ -39,10 +45,10 @@ extension DocumentApi on AuthService {
           : const Duration(seconds: 30),
       failureMessage: 'Document request failed',
       timeoutMessage: extracting
-          ? 'The request timed out. Check Document History before extracting again.'
+          ? 'Scanning took too long. Check your history before trying again.'
           : 'The request timed out. Refresh the document to check its latest state.',
       connectionMessage: extracting
-          ? 'Connection interrupted. Check Document History before extracting again.'
+          ? 'Connection lost. Check your history before trying again.'
           : 'Could not reach the server. Please check your connection.',
     );
   }
