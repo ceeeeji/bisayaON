@@ -1,0 +1,75 @@
+# Python environment and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Sensitive environment configuration
+.env
+.env.*
+!.env.example
+
+# Private uploaded documents
+/backend/storage/
+
+# Backup source files
+*_backup.py
+backup_*.py
+
+# Database backups
+*.dump
+*.backup
+*.bak
+
+# Model caches
+.cache/
+
+# Credentials and signing keys
+*.pem
+*.key
+*.jks
+*.keystore
+*.p12
+key.properties
+local.properties
+
+# Submission archives
+*.zip
+
+# Flutter and Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+coverage/
+**/Flutter/ephemeral/
+
+# Android
+/android/.gradle/
+/android/.kotlin/
+.cxx/
+captures/
+
+# IDE configuration
+.idea/
+*.iml
+
+# Temporary OCR outputs
+/backend/ml/text_band_previews*/
+
+# Temporary TTS tests
+/backend/test_tts_fallback.py
+/backend/ml/test_gemini_tts.py
+/backend/ml/gemini_tts_test.wav
+/backend/fallback_test.wav
+
+# Temporary files
+*.log
+*.tmp   
+.DS_Store
+Thumbs.db
