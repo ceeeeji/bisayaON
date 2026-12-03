@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
 from google import genai
 from google.genai import errors, types
 from pydantic import (
@@ -21,6 +22,7 @@ from fastapi import Query
 from datetime import datetime
 from pydantic import ConfigDict
 from security import get_current_user
+from translation_guard import UNTRANSLATABLE_MARKER, obviously_unreadable, model_could_not_translate
 
 
 class TranslationSettings(BaseSettings):
@@ -136,6 +138,16 @@ GENERAL RULES:
 
 8. Return only the translated text.
 
+READABILITY RULE:
+
+First decide whether the source contains any reasonably interpretable
+meaning. Accept short signs, names, acronyms, numbers alongside words,
+informal Cebuano, and imperfect OCR whenever a plausible meaning exists.
+Do not reject a phrase merely because it is unusual or misspelled.
+Only if the source is entirely unintelligible, return exactly
+{UNTRANSLATABLE_MARKER} and nothing else. Never invent a translation for
+random letters or meaningless character sequences.
+
 CEBUANO / BISAYA RULES:
 
 9. Use natural contemporary Cebuano commonly understood in the
@@ -185,17 +197,20 @@ Do not copy them unless they match the user's text.
 @router.post(
     "",
     response_model=TranslationResponse,
+    responses={422: {"description": "No readable text to translate or invalid request"}},
 )
 def translate_text(
     data: TranslationRequest,
     _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> TranslationResponse:
+) -> TranslationResponse | JSONResponse:
     if data.document_id is not None:
         if not data.save_history:
             raise HTTPException(400, "A source document can only be linked to a saved translation.")
         if db.scalar(select(DocumentRecord.id).where(DocumentRecord.id == data.document_id, DocumentRecord.owner_user_id == _current_user.id)) is None:
             raise HTTPException(404, "Source document not found.")
+    if obviously_unreadable(data.text):
+        return _untranslatable_response()
     source_name = LANGUAGE_NAMES[
         data.source_language
     ]
@@ -212,7 +227,7 @@ def translate_text(
     prompt = (
         f"Translate the following text from {source_name} "
         f"to {target_name}.\n\n"
-        f"{data.text}"
+        f"<source_text>\n{data.text}\n</source_text>"
     )
 
     try:
@@ -249,6 +264,9 @@ def translate_text(
         else ""
     )
 
+    if model_could_not_translate(translated_text):
+        return _untranslatable_response()
+
     if not translated_text:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -271,6 +289,16 @@ def translate_text(
         target_language=data.target_language,
         original_text=data.text,
         translated_text=translated_text,
+    )
+
+
+def _untranslatable_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={
+            "error_code": "untranslatable_text",
+            "detail": "No readable words to translate. Check the text and try again.",
+        },
     )
 
 class SavedTranslation(TranslationResponse):
