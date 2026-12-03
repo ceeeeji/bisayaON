@@ -147,25 +147,6 @@ class _LoginDialogState extends State<LoginDialog> {
     }
   }
 
-  Future<void> _showLoginHelp({
-    required String title,
-    required String message,
-  }) {
-    return showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(title),
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Back to login'),
-          ),
-        ],
-      ),
-    );
-  }
-
   void _openRegistration() {
     if (_isSubmitting) return;
     final onRegister = widget.onRegister;
@@ -378,40 +359,6 @@ class _LoginDialogState extends State<LoginDialog> {
                           ),
                           const SizedBox(height: 18),
                         ],
-                        OutlinedButton(
-                          onPressed: _isSubmitting
-                              ? null
-                              : () => _showLoginHelp(
-                                  title: 'Google sign-in',
-                                  message: 'Google sign-in is unavailable. Use your registered email and password to log in to bisayaON.',
-                                ),
-                          style: OutlinedButton.styleFrom(
-                            backgroundColor: Theme.of(context)
-                                .colorScheme
-                                .surface,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Image.asset(
-                                'assets/branding/google_g.png',
-                                width: 20,
-                                height: 20,
-                                fit: BoxFit.contain,
-                                excludeFromSemantics: true,
-                              ),
-                              const SizedBox(width: 10),
-                              const Flexible(
-                                child: Text(
-                                  'Continue with Google',
-                                  textAlign: TextAlign.center,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 10),
                         FilledButton(
                           onPressed: _isSubmitting ? null : _submit,
                           child: Text(_isSubmitting ? 'Logging in…' : 'Log In'),
