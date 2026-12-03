@@ -1,9 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show ChangeNotifier, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:web/web.dart' as web;
+
+part 'document_api.dart';
+part 'text_tools_api.dart';
+part 'expansion_api.dart';
 
 class AuthException implements Exception {
   const AuthException(this.message, {this.statusCode});
@@ -14,7 +19,12 @@ class AuthException implements Exception {
 }
 
 class AuthUser {
-  const AuthUser({required this.id, required this.username, required this.email, required this.role});
+  const AuthUser({
+    required this.id,
+    required this.username,
+    required this.email,
+    required this.role,
+  });
   final int id;
   final String username;
   final String email;
@@ -30,6 +40,57 @@ class AuthUser {
   }
 }
 
+class OtpChallenge {
+  const OtpChallenge._(
+    this.id,
+    this.purpose,
+    this.expiresAt,
+    this.resendAt,
+    this.message,
+    this._generation,
+  );
+  final int id;
+  final String purpose;
+  final DateTime expiresAt;
+  final DateTime resendAt;
+  final String message;
+  final int _generation;
+
+  factory OtpChallenge._parse(
+    Map<String, dynamic> data,
+    int generation,
+    DateTime received,
+  ) {
+    final id = data['challenge_id'];
+    final expiry = data['expires_in'];
+    final wait = data['resend_available_in'];
+    final purpose = data['purpose'];
+    final message = data['message'];
+    if (data['verification_required'] != true ||
+        id is! int ||
+        id <= 0 ||
+        expiry is! int ||
+        expiry < 0 ||
+        wait is! int ||
+        wait < 0 ||
+        purpose is! String ||
+        !const {'registration', 'dormant_login'}.contains(purpose) ||
+        message is! String) {
+      throw const AuthException(
+        'The server returned an invalid verification challenge.',
+      );
+    }
+    return OtpChallenge._(
+      id,
+      purpose,
+      received.add(Duration(seconds: expiry)),
+      received.add(Duration(seconds: wait)),
+      message,
+      generation,
+    );
+  }
+}
+
 class AuthService extends ChangeNotifier {
   AuthService._() : _client = http.Client();
 
@@ -37,7 +98,8 @@ class AuthService extends ChangeNotifier {
   AuthService.forTesting({required http.Client client}) : _client = client;
   static final instance = AuthService._();
   static const baseUrl = String.fromEnvironment(
-    'API_BASE_URL', defaultValue: 'http://127.0.0.1:8000',
+    'API_BASE_URL',
+    defaultValue: 'http://127.0.0.1:8000',
   );
   final http.Client _client;
   AuthUser? _user;
@@ -64,10 +126,13 @@ class AuthService extends ChangeNotifier {
 
   void _saveSession(String token, DateTime expiresAt) {
     try {
-      web.window.sessionStorage.setItem(_storageKey, jsonEncode({
-        'token': token,
-        'expires_at': expiresAt.toUtc().toIso8601String(),
-      }));
+      web.window.sessionStorage.setItem(
+        _storageKey,
+        jsonEncode({
+          'token': token,
+          'expires_at': expiresAt.toUtc().toIso8601String(),
+        }),
+      );
     } catch (_) {
       throw const AuthException(
         'Browser session storage is blocked. Allow site storage and try logging in again.',
@@ -147,81 +212,172 @@ class AuthService extends ChangeNotifier {
     }
   }
 
-  bool get isSignedIn => _user != null && _token != null &&
-      _expiresAt != null && DateTime.now().isBefore(_expiresAt!);
+  bool get isSignedIn =>
+      _user != null &&
+      _token != null &&
+      _expiresAt != null &&
+      DateTime.now().isBefore(_expiresAt!);
   AuthUser? get user => isSignedIn ? _user : null;
 
   void expireIfNeeded() {
     if (_token != null && !isSignedIn) logout();
   }
 
-  Uri _url(String path) => Uri.parse('${baseUrl.replaceAll(RegExp(r'/+$'), '')}$path');
+  Uri _url(String path) =>
+      Uri.parse('${baseUrl.replaceAll(RegExp(r'/+$'), '')}$path');
 
   Future<Map<String, dynamic>> _request(
-    String path, {Map<String, dynamic>? body, String? token}
-  ) async {
+    String path, {
+    Map<String, dynamic>? body,
+    String? token,
+    int? expectedStatus,
+  }) async {
     final headers = <String, String>{
       'Accept': 'application/json',
       if (body != null) 'Content-Type': 'application/json',
       if (token != null) 'Authorization': 'Bearer $token',
     };
     try {
-      final response = await (body == null
-          ? _client.get(_url(path), headers: headers)
-          : _client.post(_url(path), headers: headers, body: jsonEncode(body)))
-          .timeout(const Duration(seconds: 20));
-      Map<String, dynamic>? data;
+      final url = _url(path);
+      final pending = body == null
+          ? _client.get(url, headers: headers)
+          : _client.post(url, headers: headers, body: jsonEncode(body));
+      final response = await pending.timeout(const Duration(seconds: 20));
+      Object? data;
       try {
-        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-        if (decoded is Map<String, dynamic>) data = decoded;
+        data = jsonDecode(utf8.decode(response.bodyBytes));
       } on FormatException {
-        // A proxy or unavailable server may return a non-JSON response.
+        // An unavailable service may return HTML or an empty body.
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        if (response.statusCode >= 500) {
-          throw const AuthException('The server could not complete the request. Please try again.');
+        final detail = data is Map ? data['detail'] : null;
+        if (response.statusCode >= 500 && response.statusCode != 503) {
+          throw AuthException(
+            'The server could not complete the request. Please try again.',
+            statusCode: response.statusCode,
+          );
         }
-        final detail = data?['detail'];
-        if (detail is String) throw AuthException(detail, statusCode: response.statusCode);
+        if (detail is String)
+          throw AuthException(detail, statusCode: response.statusCode);
         if (detail is List) {
           final messages = detail.whereType<Map>().map((error) {
             final location = error['loc'];
-            final field = location is List && location.isNotEmpty ? '${location.last}: ' : '';
+            final field = location is List && location.isNotEmpty
+                ? '${location.last}: '
+                : '';
             return '$field${error['msg'] ?? 'Invalid value.'}';
           }).toSet();
-          if (messages.isNotEmpty) throw AuthException(messages.join('\n'), statusCode: response.statusCode);
+          if (messages.isNotEmpty)
+            throw AuthException(
+              messages.join('\n'),
+              statusCode: response.statusCode,
+            );
         }
-        throw AuthException('The request was rejected. Please check your details.', statusCode: response.statusCode);
+        throw AuthException(
+          'The request was rejected. Please check your details.',
+          statusCode: response.statusCode,
+        );
       }
-      if (data == null) throw const AuthException('The server returned an unexpected response.');
+      if ((expectedStatus != null && response.statusCode != expectedStatus) ||
+          data is! Map<String, dynamic>) {
+        throw const AuthException(
+          'The server returned an unexpected response.',
+        );
+      }
       return data;
     } on TimeoutException {
-      throw const AuthException('The request timed out. Check your connection and try again.');
+      throw const AuthException(
+        'The request timed out. Check your connection and try again.',
+      );
     } on http.ClientException {
-      throw const AuthException('Cannot reach the server. Make sure the backend is running.');
+      throw const AuthException(
+        'Cannot reach the server. Make sure the backend is running.',
+      );
     }
   }
 
-  Future<void> register({required String username, required String email,
-      required String password, required bool privacyAccepted}) async {
-    await _request('/api/auth/register', body: {
-      'username': username.trim().toLowerCase(),
-      'email': email.trim().toLowerCase(),
-      'password': password,
-      'privacy_accepted': privacyAccepted,
-    });
+  Future<OtpChallenge> register({
+    required String username,
+    required String email,
+    required String password,
+    required bool privacyAccepted,
+  }) async {
+    final generation = ++_sessionGeneration;
+    final data = await _request(
+      '/api/auth/register',
+      body: {
+        'username': username.trim().toLowerCase(),
+        'email': email.trim().toLowerCase(),
+        'password': password,
+        'privacy_accepted': privacyAccepted,
+      },
+    );
+    _checkGeneration(generation);
+    return OtpChallenge._parse(data, generation, DateTime.now());
   }
 
-  Future<void> login({required String email, required String password}) async {
-    final generation = ++_sessionGeneration;
+  void _checkGeneration(int generation) {
+    if (generation != _sessionGeneration) {
+      throw const AuthException('This sign-in was canceled. Please try again.');
+    }
+  }
+
+  Future<OtpChallenge?> login({
+    required String email,
+    required String password,
+  }) async {
+    return _login(email, password, ++_sessionGeneration);
+  }
+
+  Future<OtpChallenge?> requestOtpAgain(
+    OtpChallenge current,
+    String identifier,
+    String password,
+  ) {
+    _checkGeneration(current._generation);
+    return _login(identifier, password, current._generation);
+  }
+
+  Future<OtpChallenge?> _login(
+    String email,
+    String password,
+    int generation,
+  ) async {
     final requestedAt = DateTime.now();
-    final data = await _request('/api/auth/login', body: {
-      'email': email.trim().toLowerCase(), 'password': password,
-    });
+    final data = await _request(
+      '/api/auth/login',
+      body: {'identifier': email.trim().toLowerCase(), 'password': password},
+    );
+    _checkGeneration(generation);
+    if (data['verification_required'] == true) {
+      return OtpChallenge._parse(data, generation, DateTime.now());
+    }
+    await _acceptSession(data, requestedAt, generation);
+    return null;
+  }
+
+  Future<void> verifyOtp(OtpChallenge challenge, String code) async {
+    _checkGeneration(challenge._generation);
+    final started = DateTime.now();
+    final data = await _request(
+      '/api/auth/verify-otp',
+      body: {'challenge_id': challenge.id, 'otp': code},
+    );
+    await _acceptSession(data, started, challenge._generation);
+  }
+
+  Future<void> _acceptSession(
+    Map<String, dynamic> data,
+    DateTime requestedAt,
+    int generation,
+  ) async {
+    _checkGeneration(generation);
     final token = data['access_token'];
     final seconds = data['expires_in'];
     if (token is! String || token.isEmpty || seconds is! int || seconds <= 0) {
-      throw const AuthException('The server returned an invalid login response.');
+      throw const AuthException(
+        'The server returned an invalid login response.',
+      );
     }
     // Start before the request so network delays cannot extend the local lifetime.
     final expiresAt = requestedAt.add(Duration(seconds: seconds));
@@ -246,8 +402,63 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<http.Response> _authenticatedResponse(
+    http.BaseRequest request, {
+    required Duration timeout,
+    required String failureMessage,
+    required String timeoutMessage,
+    required String connectionMessage,
+  }) async {
+    expireIfNeeded();
+    final generation = _sessionGeneration;
+    final token = _token;
+    if (token == null || !isSignedIn) {
+      throw const AuthException('Your session ended. Please log in again.');
+    }
+    request.headers['Authorization'] = 'Bearer $token';
+    try {
+      final response = await _client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
+      if (generation != _sessionGeneration || !isSignedIn) {
+        throw const AuthException('Your session ended. Please log in again.');
+      }
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return response;
+      }
+      String? message;
+      try {
+        final data = jsonDecode(utf8.decode(response.bodyBytes));
+        final detail = data is Map ? data['detail'] : null;
+        if (detail is String) message = detail;
+        if (detail is List) {
+          message = detail
+              .whereType<Map>()
+              .map((item) => item['msg'])
+              .whereType<String>()
+              .join('\n');
+        }
+      } on FormatException {
+        // Proxies can return non-JSON errors.
+      }
+      if (response.statusCode == 401 || response.statusCode == 403) logout();
+      throw AuthException(
+        message?.isNotEmpty == true
+            ? message!
+            : '$failureMessage (${response.statusCode}).',
+        statusCode: response.statusCode,
+      );
+    } on TimeoutException {
+      throw AuthException(timeoutMessage);
+    } on http.ClientException {
+      throw AuthException(connectionMessage);
+    }
+  }
+
   Future<Map<String, dynamic>> _accountRequest(
-    String path, Map<String, dynamic> body,
+    String path,
+    Map<String, dynamic> body,
   ) async {
     expireIfNeeded();
     final token = _token;
@@ -262,8 +473,44 @@ class AuthService extends ChangeNotifier {
     }
   }
 
-  Future<void> changePassword({required String currentPassword,
-      required String newPassword}) async {
+  Future<String> requestPasswordReset(String email) async {
+    final data = await _request(
+      '/api/auth/forgot-password',
+      body: {'email': email.trim().toLowerCase()},
+      expectedStatus: 202,
+    );
+    return _recoveryMessage(data);
+  }
+
+  Future<String> resetPassword({
+    required String email,
+    required String otp,
+    required String newPassword,
+    required String confirmNewPassword,
+  }) async {
+    final data = await _request(
+      '/api/auth/reset-password',
+      body: {
+        'email': email.trim().toLowerCase(),
+        'otp': otp,
+        'new_password': newPassword,
+        'confirm_new_password': confirmNewPassword,
+      },
+      expectedStatus: 200,
+    );
+    return _recoveryMessage(data);
+  }
+
+  String _recoveryMessage(Map<String, dynamic> data) {
+    final message = data['message'];
+    if (message is String && message.trim().isNotEmpty) return message;
+    throw const AuthException('The server returned an unexpected response.');
+  }
+
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
     final generation = _sessionGeneration;
     await _accountRequest('/api/account/password', {
       'current_password': currentPassword,

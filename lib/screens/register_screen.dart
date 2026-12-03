@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+
 import '../widgets/reader_surface.dart';
+import '../widgets/email_otp_dialog.dart';
 
 import '../theme/app_theme.dart';
 import '../services/auth_service.dart';
@@ -49,17 +51,27 @@ class _RegisterScreenState extends State<RegisterScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('bisayaON · Draft for the web prototype',
-                  style: TextStyle(color: AppTheme.textSecondary)),
+                Text(
+                  'bisayaON · Draft for the web prototype',
+                  style: TextStyle(color: AppTheme.textSecondary),
+                ),
                 Divider(height: 32),
-                _PolicySection('Account information',
-                  'When you register, bisayaON stores your username, email address, a password hash, and the time you accept this policy.'),
-                _PolicySection('How we use this information',
-                  'We use these details to create your account and check your credentials when you sign in. Email ownership verification is currently unavailable.'),
-                _PolicySection('Images and document history',
-                  'An image you select stays in this browser tab for preview. Refreshing the page or logging out clears the selection. The web prototype does not upload the image or save a document history record.'),
-                _PolicySection('About this draft',
-                  'Before public release, this policy will need contact details for the data controller, retention periods, information about service providers, and instructions for requesting access or deletion.'),
+                _PolicySection(
+                  'Account information',
+                  'When you register, bisayaON stores your username, email address, a password hash, and the time you accept this policy.',
+                ),
+                _PolicySection(
+                  'How we use this information',
+                  'We use these details to create your account and check your credentials when you sign in. We email a verification code when you register and when you return after at least 31 days since your last login.',
+                ),
+                _PolicySection(
+                  'Images and document history',
+                  'Selecting an image previews it in this tab. Extract Text sends the original image for OCR and saves the text and document details in your history. Saving the original image is optional and off by default. You can delete the record and any saved image from Document History.',
+                ),
+                _PolicySection(
+                  'About this draft',
+                  'Before public release, this policy will need contact details for the data controller, retention periods, information about service providers, and instructions for requesting access or deletion.',
+                ),
               ],
             ),
           ),
@@ -77,41 +89,42 @@ class _RegisterScreenState extends State<RegisterScreen> {
   Future<void> _submit() async {
     if (_isSubmitting || !_formKey.currentState!.validate()) return;
     FocusScope.of(context).unfocus();
-    setState(() { _isSubmitting = true; _errorMessage = null; });
+    setState(() {
+      _isSubmitting = true;
+      _errorMessage = null;
+    });
     try {
-      await AuthService.instance.register(
+      final email = _emailController.text;
+      final password = _passwordController.text;
+      final challenge = await AuthService.instance.register(
         username: _usernameController.text,
-        email: _emailController.text,
-        password: _passwordController.text,
+        email: email,
+        password: password,
         privacyAccepted: _privacyAcknowledged,
       );
       if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) => PopScope(
-          canPop: false,
-          child: AlertDialog(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-            icon: const Icon(Icons.check_circle_outline_rounded,
-                color: AppTheme.primary, size: 48),
-            title: const Text('Successfully registered'),
-            content: const Text('Your account is ready. You can now log in using your email and password.'),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Back to home'),
-              ),
-            ],
-          ),
-        ),
+      final verified = await EmailOtpDialog.show(
+        context,
+        challenge,
+        (current) =>
+            AuthService.instance.requestOtpAgain(current, email, password),
       );
       if (!mounted) return;
-      Navigator.of(context).pushNamedAndRemoveUntil('/', (_) => false);
+      if (verified == true && AuthService.instance.isSignedIn) {
+        Navigator.of(context)
+            .pushNamedAndRemoveUntil('/dashboard', (_) => false);
+      } else {
+        // The account already exists. Login can resume its registration challenge.
+        widget.onLogin();
+      }
     } on AuthException catch (error) {
       if (mounted) setState(() => _errorMessage = error.message);
     } catch (_) {
-      if (mounted) setState(() => _errorMessage = 'Could not create your account. Please try again.');
+      if (mounted)
+        setState(
+          () => _errorMessage =
+              'Could not create your account. Please try again.',
+        );
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }
@@ -120,7 +133,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: AppTheme.surface,
+      backgroundColor: AppTheme.background,
       body: SafeArea(
         child: _RegistrationLayout(
           child: Column(
@@ -133,12 +146,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Text(
-                      'Create your account.',
+                      'Create your account',
                       textAlign: TextAlign.start,
                       style: Theme.of(context).textTheme.headlineMedium
                           ?.copyWith(
-                            fontSize: 34,
-                            fontWeight: FontWeight.w800,
+                            fontSize: 32,
+                            fontWeight: FontWeight.w700,
                             letterSpacing: -0.8,
                           ),
                     ),
@@ -149,13 +162,13 @@ class _RegisterScreenState extends State<RegisterScreen> {
                       textAlign: TextAlign.start,
                       style: TextStyle(
                         color: AppTheme.textSecondary,
-                        fontSize: 17,
+                        fontSize: 15,
                         height: 1.6,
                       ),
                     ),
                     const SizedBox(height: 32),
                     TextFormField(
-                      style: const TextStyle(fontSize: 17),
+                      style: const TextStyle(fontSize: 15),
                       controller: _usernameController,
                       enabled: !_isSubmitting,
                       textInputAction: TextInputAction.next,
@@ -167,11 +180,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           vertical: 17,
                         ),
                         labelStyle: TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         hintStyle: TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         labelText: 'Username',
@@ -203,7 +216,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     ),
                     const SizedBox(height: 18),
                     TextFormField(
-                      style: const TextStyle(fontSize: 17),
+                      style: const TextStyle(fontSize: 15),
                       controller: _emailController,
                       enabled: !_isSubmitting,
                       keyboardType: TextInputType.emailAddress,
@@ -216,11 +229,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           vertical: 17,
                         ),
                         labelStyle: TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         hintStyle: TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         labelText: 'Email',
@@ -245,7 +258,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     ),
                     const SizedBox(height: 18),
                     TextFormField(
-                      style: const TextStyle(fontSize: 17),
+                      style: const TextStyle(fontSize: 15),
                       controller: _passwordController,
                       enabled: !_isSubmitting,
                       obscureText: _hidePassword,
@@ -259,11 +272,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           vertical: 17,
                         ),
                         labelStyle: const TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         hintStyle: const TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         labelText: 'Password',
@@ -304,7 +317,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     ),
                     const SizedBox(height: 18),
                     TextFormField(
-                      style: const TextStyle(fontSize: 17),
+                      style: const TextStyle(fontSize: 15),
                       controller: _confirmPasswordController,
                       enabled: !_isSubmitting,
                       obscureText: _hideConfirmation,
@@ -318,11 +331,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           vertical: 17,
                         ),
                         labelStyle: const TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         hintStyle: const TextStyle(
-                          fontSize: 17,
+                          fontSize: 15,
                           color: AppTheme.textSecondary,
                         ),
                         labelText: 'Confirm password',
@@ -472,11 +485,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         ),
                         child: Semantics(
                           liveRegion: true,
-                          child: Text(_errorMessage!,
-                          style: TextStyle(
-                            color: AppTheme.error,
-                            fontSize: 14,
-                            height: 1.5,
+                          child: Text(
+                            _errorMessage!,
+                            style: TextStyle(
+                              color: AppTheme.error,
+                              fontSize: 14,
+                              height: 1.5,
                             ),
                           ),
                         ),
@@ -498,13 +512,19 @@ class _RegisterScreenState extends State<RegisterScreen> {
                               children: [
                                 SizedBox.square(
                                   dimension: 18,
-                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
                                 ),
                                 SizedBox(width: 12),
                                 Text('Creating account…'),
                               ],
                             )
-                          : Text(_errorMessage == null ? 'Create Account' : 'Try again'),
+                          : Text(
+                              _errorMessage == null
+                                  ? 'Create Account'
+                                  : 'Try again',
+                            ),
                     ),
                     const SizedBox(height: 20),
                     Wrap(
@@ -545,12 +565,21 @@ class _PolicySection extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Semantics(header: true, child: Text(heading,
-          style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700))),
-        const SizedBox(height: 5),
-        Text(body, style: const TextStyle(height: 1.5)),
-      ]),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Semantics(
+            header: true,
+            child: Text(
+              heading,
+              style: Theme.of(context).textTheme.titleSmall
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+          ),
+          const SizedBox(height: 5),
+          Text(body, style: const TextStyle(height: 1.5)),
+        ],
+      ),
     );
   }
 }
@@ -583,13 +612,25 @@ class _RegistrationLayout extends StatelessWidget {
                     constraints: BoxConstraints(minHeight: viewport.maxHeight),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 36,
-                        vertical: 48,
+                        horizontal: 40,
+                        vertical: 40,
                       ),
                       child: Center(
                         child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 600),
-                          child: child,
+                          constraints: const BoxConstraints(maxWidth: 500),
+                          child: Container(
+                            padding: const EdgeInsets.all(32),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context).colorScheme.surface,
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .outlineVariant,
+                              ),
+                            ),
+                            child: child,
+                          ),
                         ),
                       ),
                     ),
@@ -612,7 +653,7 @@ class _RegistrationLayout extends StatelessWidget {
                 ),
                 child: Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 600),
+                    constraints: const BoxConstraints(maxWidth: 500),
                     child: child,
                   ),
                 ),
@@ -636,9 +677,16 @@ class _RegistrationLayout extends StatelessWidget {
         alignment: Alignment.center,
         children: [
           Padding(
-            padding: EdgeInsets.fromLTRB(inset, 112, inset, isDesktop ? 64 : 32),
-            child: SizedBox(width: double.infinity,
-              child: _buildIntroduction(context, isDesktop)),
+            padding: EdgeInsets.fromLTRB(
+              inset,
+              112,
+              inset,
+              isDesktop ? 64 : 32,
+            ),
+            child: SizedBox(
+              width: double.infinity,
+              child: _buildIntroduction(context, isDesktop),
+            ),
           ),
           Positioned(
             top: 24,
@@ -682,11 +730,11 @@ class _RegistrationLayout extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          'Everyday signs.\nClearer words.',
+          'A clearer way\nto read.',
           style: Theme.of(context).textTheme.headlineLarge?.copyWith(
             color: Colors.white,
             fontSize: headingSize,
-            fontWeight: FontWeight.w800,
+            fontWeight: FontWeight.w700,
             height: 1.15,
             letterSpacing: -1,
           ),
@@ -697,33 +745,35 @@ class _RegistrationLayout extends StatelessWidget {
           'with bisayaON.',
           style: TextStyle(
             color: Color(0xFFCCFBF1),
-            fontSize: isDesktop ? 20 : 16,
+            fontSize: isDesktop ? 18 : 16,
             height: 1.7,
           ),
         ),
-        SizedBox(height: isDesktop ? 48 : 28),
-        _buildFeature(
-          isDesktop: isDesktop,
-          icon: Icons.add_photo_alternate_outlined,
-          title: 'Start with a photo',
-          description: 'Upload a clear image of a sign or document.',
-        ),
-        const SizedBox(height: 24),
-        _buildFeature(
-          isDesktop: isDesktop,
-          icon: Icons.translate,
-          title: 'Understand the text',
-          description:
-              'Review extracted words and translate '
-              'between Cebuano and English.',
-        ),
-        const SizedBox(height: 24),
-        _buildFeature(
-          isDesktop: isDesktop,
-          icon: Icons.volume_up_outlined,
-          title: 'Hear it aloud',
-          description: 'Listen to the words using text-to-speech.',
-        ),
+        if (isDesktop) ...[
+          const SizedBox(height: 40),
+          _buildFeature(
+            isDesktop: isDesktop,
+            icon: Icons.add_photo_alternate_outlined,
+            title: 'Start with a photo',
+            description: 'Upload a clear image of a sign or document.',
+          ),
+          const SizedBox(height: 24),
+          _buildFeature(
+            isDesktop: isDesktop,
+            icon: Icons.translate,
+            title: 'Understand the text',
+            description:
+                'Review extracted words and translate '
+                'between Cebuano and English.',
+          ),
+          const SizedBox(height: 24),
+          _buildFeature(
+            isDesktop: isDesktop,
+            icon: Icons.volume_up_outlined,
+            title: 'Hear it aloud',
+            description: 'Listen to the words using text-to-speech.',
+          ),
+        ],
       ],
     );
   }
@@ -754,7 +804,7 @@ class _RegistrationLayout extends StatelessWidget {
                 title,
                 style: TextStyle(
                   color: Colors.white,
-                  fontSize: isDesktop ? 20 : 15,
+                  fontSize: isDesktop ? 17 : 15,
                   fontWeight: FontWeight.w700,
                 ),
               ),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'screens/dashboard_screen.dart';
+import 'screens/admin_screen.dart';
 import 'screens/landing_screen.dart';
 import 'screens/register_screen.dart';
 import 'services/auth_service.dart';
@@ -128,7 +129,8 @@ class _DashboardGate extends StatelessWidget {
       builder: (context, _) {
         final user = auth.user;
         if (user == null) return const _LandingPage();
-        return DashboardScreen(user: user, onLogout: auth.logout);
+        if (user.role == 'admin') return AdminScreen(key: ValueKey(user.id), user: user, onLogout: auth.logout);
+        return DashboardScreen(key: ValueKey(user.id), user: user, onLogout: auth.logout);
       },
     );
   }

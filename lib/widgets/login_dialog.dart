@@ -1,7 +1,11 @@
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+
 import 'reader_surface.dart';
+import 'workspace_ui.dart';
+import 'password_recovery_dialog.dart';
+import 'email_otp_dialog.dart';
 
 import '../theme/app_theme.dart';
 import '../services/auth_service.dart';
@@ -34,10 +38,12 @@ class _LoginDialogState extends State<LoginDialog> {
 
   final _emailFocus = FocusNode();
   final _passwordFocus = FocusNode();
+  bool _showingChild = false;
   bool _credentialsRejected = false;
   bool _hidePassword = true;
   bool _isSubmitting = false;
   String? _errorMessage;
+  String? _resetMessage;
 
   @override
   void dispose() {
@@ -53,28 +59,50 @@ class _LoginDialogState extends State<LoginDialog> {
     FocusScope.of(context).unfocus();
     setState(() {
       _isSubmitting = true;
+      _resetMessage = null;
       _credentialsRejected = false;
       _errorMessage = null;
     });
     try {
-      await AuthService.instance.login(
-        email: _emailController.text,
-        password: _passwordController.text,
+      final identifier = _emailController.text;
+      final password = _passwordController.text;
+      final challenge = await AuthService.instance.login(
+        email: identifier,
+        password: password,
       );
       if (!mounted) return;
+      if (challenge != null) {
+        setState(() => _showingChild = true);
+        final verified = await EmailOtpDialog.show(
+          context,
+          challenge,
+          (current) => AuthService.instance.requestOtpAgain(
+            current,
+            identifier,
+            password,
+          ),
+          overLogin: true,
+        );
+        if (!mounted || verified != true) return;
+      }
       Navigator.of(context).pop(true);
     } on AuthException catch (error) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _errorMessage = error.message;
           _credentialsRejected = error.statusCode == 401;
         });
+      }
     } catch (_) {
-      if (mounted)
+      if (mounted) {
         setState(() => _errorMessage = 'Could not log in. Please try again.');
+      }
     } finally {
       if (mounted) {
-        setState(() => _isSubmitting = false);
+        setState(() {
+          _isSubmitting = false;
+          _showingChild = false;
+        });
         if (_errorMessage != null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && !_isSubmitting) _passwordFocus.requestFocus();
@@ -90,6 +118,33 @@ class _LoginDialogState extends State<LoginDialog> {
       _errorMessage = null;
       _credentialsRejected = false;
     });
+  }
+
+  Future<void> _recoverPassword() async {
+    if (_isSubmitting || _showingChild) return;
+    final identifier = _emailController.text.trim();
+    setState(() => _showingChild = true);
+    final result = await PasswordRecoveryDialog.show(
+      context,
+      initialEmail: identifier.contains('@') ? identifier : '',
+    );
+    if (!mounted) return;
+    setState(() {
+      _showingChild = false;
+      if (result != null) {
+        _emailController.text = result.email;
+        _passwordController.clear();
+        _hidePassword = true;
+        _errorMessage = null;
+        _credentialsRejected = false;
+        _resetMessage = result.message;
+      }
+    });
+    if (result != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _passwordFocus.requestFocus();
+      });
+    }
   }
 
   Future<void> _showLoginHelp({
@@ -120,19 +175,20 @@ class _LoginDialogState extends State<LoginDialog> {
 
   @override
   Widget build(BuildContext context) {
+    if (_showingChild) return const SizedBox.shrink();
+    final inset = MediaQuery.sizeOf(context).width < 520 ? 20.0 : 32.0;
     return BackdropFilter(
       filter: ImageFilter.blur(sigmaX: 7, sigmaY: 7),
       child: Dialog(
-        backgroundColor: AppTheme.surface,
+        clipBehavior: Clip.antiAlias,
+        backgroundColor: Theme.of(context).colorScheme.surface,
         surfaceTintColor: Colors.transparent,
         insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520),
+          constraints: const BoxConstraints(maxWidth: 480),
           child: SingleChildScrollView(
-            padding: EdgeInsets.all(
-              MediaQuery.sizeOf(context).width < 520 ? 20 : 32,
-            ),
+            padding: EdgeInsets.zero,
             child: Form(
               key: _formKey,
               child: Column(
@@ -140,27 +196,16 @@ class _LoginDialogState extends State<LoginDialog> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   ReaderSurface(
-                    radius: 16,
+                    radius: 0,
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 12, 12, 20),
+                      padding: EdgeInsets.fromLTRB(inset, 24, inset - 8, 28),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(
                             children: [
-                              const Icon(
-                                Icons.document_scanner_outlined,
-                                color: Color(0xFFB7EAC9),
-                              ),
-                              const SizedBox(width: 8),
                               const Expanded(
-                                child: Text(
-                                  'bisayaON',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
+                                child: BrandMark(onDark: true, compact: true),
                               ),
                               IconButton(
                                 onPressed: _isSubmitting
@@ -174,194 +219,226 @@ class _LoginDialogState extends State<LoginDialog> {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 26),
                           Text(
-                            'Welcome back.',
+                            'Welcome back',
                             style: Theme.of(context).textTheme.headlineMedium
                                 ?.copyWith(
                                   color: Colors.white,
-                                  fontWeight: FontWeight.w800,
+                                  fontWeight: FontWeight.w700,
                                   letterSpacing: -.7,
                                 ),
                           ),
                           const SizedBox(height: 4),
                           const Text(
-                            'Log in with your registered email.',
+                            'Log in with your email or username.',
                             style: TextStyle(color: Color(0xFFDFECE6)),
                           ),
                         ],
                       ),
                     ),
                   ),
-                  const SizedBox(height: 24),
-                  TextFormField(
-                    controller: _emailController,
-                    focusNode: _emailFocus,
-                    readOnly: _isSubmitting,
-                    onChanged: _clearServerError,
-                    keyboardType: TextInputType.emailAddress,
-                    autofillHints: const [AutofillHints.email],
-                    textInputAction: TextInputAction.next,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    decoration: InputDecoration(
-                      errorText: _credentialsRejected
-                          ? 'Check your email and password.'
-                          : null,
-                      errorBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: AppTheme.error,
-                          width: 2,
-                        ),
-                      ),
-                      focusedErrorBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: AppTheme.error,
-                          width: 2,
-                        ),
-                      ),
-                      labelText: 'Email',
-                      hintText: 'Enter your email address',
-                      prefixIcon: Icon(Icons.mail_outline),
-                    ),
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) {
-                        return 'Please enter your email.';
-                      }
-                      if (!RegExp(
-                        r'^[^@\s]+@[^@\s]+\.[^@\s]+$',
-                      ).hasMatch(value.trim())) {
-                        return 'Please enter a valid email address.';
-                      }
-
-                      return null;
-                    },
-                  ),
-                  const SizedBox(height: 18),
-                  TextFormField(
-                    controller: _passwordController,
-                    focusNode: _passwordFocus,
-                    readOnly: _isSubmitting,
-                    onChanged: _clearServerError,
-                    obscureText: _hidePassword,
-                    autofillHints: const [AutofillHints.password],
-                    textInputAction: TextInputAction.done,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    onFieldSubmitted: (_) => _submit(),
-                    decoration: InputDecoration(
-                      errorText: _credentialsRejected
-                          ? 'Check your email and password.'
-                          : null,
-                      errorBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: AppTheme.error,
-                          width: 2,
-                        ),
-                      ),
-                      focusedErrorBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: AppTheme.error,
-                          width: 2,
-                        ),
-                      ),
-                      labelText: 'Password',
-                      hintText: 'Enter your password',
-                      prefixIcon: const Icon(Icons.lock_outline),
-                      suffixIcon: IconButton(
-                        onPressed: () {
-                          setState(() {
-                            _hidePassword = !_hidePassword;
-                          });
-                        },
-                        tooltip: _hidePassword
-                            ? 'Show password'
-                            : 'Hide password',
-                        icon: Icon(
-                          _hidePassword
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                        ),
-                      ),
-                    ),
-                    validator: (value) {
-                      if (value == null || value.isEmpty) {
-                        return 'Please enter your password.';
-                      }
-
-                      return null;
-                    },
-                  ),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: _isSubmitting
-                          ? null
-                          : () => _showLoginHelp(
-                              title: 'Forgot password?',
-                              message:
-                                  'Password reset by email is unavailable. If you are still signed in and know your current password, you can change it under Account.',
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(inset, 24, inset, inset),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextFormField(
+                          controller: _emailController,
+                          focusNode: _emailFocus,
+                          readOnly: _isSubmitting,
+                          onChanged: _clearServerError,
+                          keyboardType: TextInputType.text,
+                          autofillHints: const [AutofillHints.username],
+                          textInputAction: TextInputAction.next,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          decoration: InputDecoration(
+                            errorText: _credentialsRejected
+                                ? 'Check your sign-in details.'
+                                : null,
+                            errorBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: const BorderSide(
+                                color: AppTheme.error,
+                                width: 2,
+                              ),
                             ),
-                      child: const Text('Forgot password?'),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  if (_errorMessage != null) ...[
-                    Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: AppTheme.error.withValues(alpha: 0.06),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: AppTheme.error),
-                      ),
-                      child: Text(
-                        _errorMessage!,
-                        style: TextStyle(
-                          color: AppTheme.error,
-                          fontSize: 13,
-                          height: 1.5,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                  ],
-                  OutlinedButton(
-                    onPressed: _isSubmitting
-                        ? null
-                        : () => _showLoginHelp(
-                            title: 'Google sign-in',
-                            message:
-                                'Google sign-in is unavailable. Use your registered email and password to log in to bisayaON.',
+                            focusedErrorBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: const BorderSide(
+                                color: AppTheme.error,
+                                width: 2,
+                              ),
+                            ),
+                            labelText: 'Username or email',
+                            hintText: 'Enter your email or username',
+                            prefixIcon: Icon(Icons.mail_outline),
                           ),
-                    child: const Text('Continue with Google'),
-                  ),
-                  const SizedBox(height: 10),
-                  FilledButton(
-                    onPressed: _isSubmitting ? null : _submit,
-                    child: Text(_isSubmitting ? 'Logging in…' : 'Log In'),
-                  ),
-                  const SizedBox(height: 24),
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 4,
-                    children: [
-                      const Text(
-                        'Don’t have an account?',
-                        style: TextStyle(
-                          color: AppTheme.textSecondary,
-                          fontSize: 13,
+                          validator: (value) {
+                            if (value == null || value.trim().isEmpty) {
+                              return 'Enter your email or username.';
+                            }
+                            return null;
+                          },
                         ),
-                      ),
-                      TextButton(
-                        onPressed: _isSubmitting ? null : _openRegistration,
-                        child: const Text('Create an account'),
-                      ),
-                    ],
+                        const SizedBox(height: 18),
+                        TextFormField(
+                          controller: _passwordController,
+                          focusNode: _passwordFocus,
+                          readOnly: _isSubmitting,
+                          onChanged: _clearServerError,
+                          obscureText: _hidePassword,
+                          autofillHints: const [AutofillHints.password],
+                          textInputAction: TextInputAction.done,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onFieldSubmitted: (_) => _submit(),
+                          decoration: InputDecoration(
+                            errorText: _credentialsRejected
+                                ? 'Check your sign-in details.'
+                                : null,
+                            errorBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: const BorderSide(
+                                color: AppTheme.error,
+                                width: 2,
+                              ),
+                            ),
+                            focusedErrorBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: const BorderSide(
+                                color: AppTheme.error,
+                                width: 2,
+                              ),
+                            ),
+                            labelText: 'Password',
+                            hintText: 'Enter your password',
+                            prefixIcon: const Icon(Icons.lock_outline),
+                            suffixIcon: IconButton(
+                              onPressed: () {
+                                setState(() {
+                                  _hidePassword = !_hidePassword;
+                                });
+                              },
+                              tooltip: _hidePassword
+                                  ? 'Show password'
+                                  : 'Hide password',
+                              icon: Icon(
+                                _hidePassword
+                                    ? Icons.visibility_outlined
+                                    : Icons.visibility_off_outlined,
+                              ),
+                            ),
+                          ),
+                          validator: (value) {
+                            if (value == null || value.isEmpty) {
+                              return 'Please enter your password.';
+                            }
+
+                            return null;
+                          },
+                        ),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            onPressed: _isSubmitting ? null : _recoverPassword,
+                            child: const Text('Forgot password?'),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        if (_resetMessage != null) ...[
+                          Semantics(
+                            liveRegion: true,
+                            child: Text(
+                              _resetMessage!,
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.primary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        if (_errorMessage != null) ...[
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: AppTheme.error.withValues(alpha: 0.06),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AppTheme.error),
+                            ),
+                            child: Text(
+                              _errorMessage!,
+                              style: TextStyle(
+                                color: AppTheme.error,
+                                fontSize: 13,
+                                height: 1.5,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 18),
+                        ],
+                        OutlinedButton(
+                          onPressed: _isSubmitting
+                              ? null
+                              : () => _showLoginHelp(
+                                  title: 'Google sign-in',
+                                  message: 'Google sign-in is unavailable. Use your registered email and password to log in to bisayaON.',
+                                ),
+                          style: OutlinedButton.styleFrom(
+                            backgroundColor: Theme.of(context)
+                                .colorScheme
+                                .surface,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Image.asset(
+                                'assets/branding/google_g.png',
+                                width: 20,
+                                height: 20,
+                                fit: BoxFit.contain,
+                                excludeFromSemantics: true,
+                              ),
+                              const SizedBox(width: 10),
+                              const Flexible(
+                                child: Text(
+                                  'Continue with Google',
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        FilledButton(
+                          onPressed: _isSubmitting ? null : _submit,
+                          child: Text(_isSubmitting ? 'Logging in…' : 'Log In'),
+                        ),
+                        const SizedBox(height: 24),
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 4,
+                          children: [
+                            const Text(
+                              'Don’t have an account?',
+                              style: TextStyle(
+                                color: AppTheme.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _isSubmitting
+                                  ? null
+                                  : _openRegistration,
+                              child: const Text('Create an account'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),

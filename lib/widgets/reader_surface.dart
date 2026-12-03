@@ -18,8 +18,14 @@ class ReaderSurface extends StatelessWidget {
   Widget build(BuildContext context) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
-      child: ColoredBox(
-        color: color,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [color, Color.lerp(color, const Color(0xFF0B7665), .35)!],
+          ),
+        ),
         child: CustomPaint(painter: const _Contours(), child: child),
       ),
     );
@@ -33,7 +39,7 @@ class _Contours extends CustomPainter {
     final pen = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1
-      ..color = const Color(0x255FE5BA);
+      ..color = const Color(0x145FE5BA);
     for (var i = 0; i < 19; i++) {
       final path = Path();
       for (var j = 0; j <= 60; j++) {

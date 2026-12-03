@@ -5,7 +5,6 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
-
 class SelectedScanImage {
   const SelectedScanImage({required this.name, required this.bytes});
   final String name;
@@ -17,7 +16,12 @@ class ImageSelectionPanel extends StatefulWidget {
     super.key,
     required this.value,
     required this.onChanged,
+    required this.locked,
+    required this.onExtract,
+    required this.extracting,
   });
+  final bool locked, extracting;
+  final VoidCallback? onExtract;
   final SelectedScanImage? value;
   final ValueChanged<SelectedScanImage?> onChanged;
 
@@ -26,7 +30,7 @@ class ImageSelectionPanel extends StatefulWidget {
 }
 
 class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
-  static const _maxBytes = 20 * 1024 * 1024;
+  static const _maxBytes = 10 * 1024 * 1024;
   static const _types = XTypeGroup(
     label: 'Images',
     extensions: ['jpg', 'jpeg', 'png', 'webp'],
@@ -42,7 +46,7 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
   String? _error;
 
   Future<void> _choose() async {
-    if (_busy) return;
+    if (_busy || widget.locked) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -67,7 +71,7 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
   }
 
   Future<void> _drop(List<XFile> files) async {
-    if (_busy) return;
+    if (_busy || widget.locked) return;
     setState(() {
       _dragging = false;
       _error = null;
@@ -119,14 +123,14 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
       throw const FormatException('Choose a JPG, PNG or WebP image.');
     }
     if (await file.length() > _maxBytes) {
-      throw const FormatException('Choose an image smaller than 20 MB.');
+      throw const FormatException('Choose an image smaller than 10 MB.');
     }
     final bytes = await file.readAsBytes();
     if (bytes.isEmpty ||
         bytes.length > _maxBytes ||
         !_hasImageSignature(bytes)) {
       throw const FormatException(
-        'This file is not a supported image, or exceeds 20 MB.',
+        'This file is not a supported image, or exceeds 10 MB.',
       );
     }
     ui.Codec? codec;
@@ -148,35 +152,54 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
       decodedImage?.dispose();
       codec?.dispose();
     }
-    if (!mounted) return;
+    if (!mounted || widget.locked) return;
     widget.onChanged(SelectedScanImage(name: file.name, bytes: bytes));
   }
 
   Future<void> _inspect(SelectedScanImage image) async {
-    await showDialog<void>(context: context, builder: (dialogContext) {
-      final width = MediaQuery.sizeOf(dialogContext).width;
-      return Dialog(
-        clipBehavior: Clip.antiAlias,
-        insetPadding: EdgeInsets.all(width < 600 ? 12 : 40),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1100, maxHeight: 760),
-          child: Column(children: [
-            ListTile(
-              leading: const Icon(Icons.zoom_in),
-              title: Text(image.name, overflow: TextOverflow.ellipsis, maxLines: 1),
-              subtitle: const Text('Scroll or pinch to zoom. Drag to pan.'),
-              trailing: IconButton(tooltip: 'Close image', icon: const Icon(Icons.close),
-                onPressed: () => Navigator.pop(dialogContext)),
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final width = MediaQuery.sizeOf(dialogContext).width;
+        return Dialog(
+          clipBehavior: Clip.antiAlias,
+          insetPadding: EdgeInsets.all(width < 600 ? 12 : 40),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1100, maxHeight: 760),
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.zoom_in),
+                  title: Text(
+                    image.name,
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                  ),
+                  subtitle: const Text('Scroll or pinch to zoom. Drag to pan.'),
+                  trailing: IconButton(
+                    tooltip: 'Close image',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(dialogContext),
+                  ),
+                ),
+                Expanded(
+                  child: SizedBox.expand(
+                    child: ColoredBox(
+                      color: const Color(0xFF142923),
+                      child: InteractiveViewer(
+                        minScale: 1,
+                        maxScale: 6,
+                        child: Image.memory(image.bytes, fit: BoxFit.contain),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            Expanded(child: SizedBox.expand(child: ColoredBox(
-              color: const Color(0xFF142923),
-              child: InteractiveViewer(minScale: 1, maxScale: 6,
-                child: Image.memory(image.bytes, fit: BoxFit.contain)),
-            ))),
-          ]),
-        ),
-      );
-    });
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -214,30 +237,38 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
         ),
         const SizedBox(height: 12),
         Text(
-          'Choose a clear photo of a sign or document.',
+          'Upload a sign or printed page to extract its text.',
           style: TextStyle(color: scheme.onSurfaceVariant, height: 1.6),
         ),
         const SizedBox(height: 24),
         DropTarget(
-          enable: !_busy,
+          enable: !_busy && !widget.locked,
           onDragEntered: (_) => setState(() => _dragging = true),
           onDragExited: (_) => setState(() => _dragging = false),
           onDragDone: (details) => _drop(details.files),
           child: Semantics(
-            label: selected == null ? 'Choose an image or drop it here' : 'Open image preview',
+            label: selected == null
+                ? 'Choose an image or drop it here'
+                : 'Open image preview',
             button: true,
             child: InkWell(
-              onTap: _busy ? null : selected == null ? _choose : () => _inspect(selected),
-              borderRadius: BorderRadius.circular(16),
+              onTap: _busy || widget.locked
+                  ? null
+                  : selected == null
+                  ? _choose
+                  : () => _inspect(selected),
+              borderRadius: BorderRadius.circular(18),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 150),
-                height: 340,
+                height: MediaQuery.sizeOf(context).width < 600 ? 270 : 310,
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
                   color: _dragging
                       ? scheme.primary.withValues(alpha: 0.16)
-                      : selected == null ? scheme.primary.withValues(alpha: 0.06) : theme.scaffoldBackgroundColor,
-                  borderRadius: BorderRadius.circular(16),
+                      : selected == null
+                      ? scheme.primary.withValues(alpha: 0.035)
+                      : theme.scaffoldBackgroundColor,
+                  borderRadius: BorderRadius.circular(18),
                   border: Border.all(
                     color: _dragging ? scheme.primary : scheme.outline,
                     width: _dragging ? 2 : 1,
@@ -267,12 +298,15 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
                               borderRadius: BorderRadius.circular(18),
                               border: Border.all(color: scheme.outline),
                             ),
-                            child: Icon(Icons.add_photo_alternate_outlined,
-                              color: scheme.primary, size: 40),
+                            child: Icon(
+                              Icons.add_photo_alternate_outlined,
+                              color: scheme.primary,
+                              size: 40,
+                            ),
                           ),
                           const SizedBox(height: 18),
                           Text(
-                            'Drag an image here',
+                            'Drop a photo to begin',
                             textAlign: TextAlign.center,
                             style: theme.textTheme.titleMedium?.copyWith(
                               fontWeight: FontWeight.w600,
@@ -280,13 +314,13 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            'or click to choose a file',
+                            'or browse your files',
                             textAlign: TextAlign.center,
                             style: TextStyle(color: scheme.onSurfaceVariant),
                           ),
                           const SizedBox(height: 14),
                           Text(
-                            'JPG, PNG or WebP · Up to 20 MB',
+                            'JPG, PNG or WebP · Up to 10 MB',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               color: scheme.onSurfaceVariant,
@@ -320,11 +354,16 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              IconButton(tooltip: 'Enlarge image', icon: const Icon(Icons.zoom_in),
-                onPressed: _busy ? null : () => _inspect(selected)),
+              IconButton(
+                tooltip: 'Enlarge image',
+                icon: const Icon(Icons.zoom_in),
+                onPressed: _busy || widget.locked
+                    ? null
+                    : () => _inspect(selected),
+              ),
               IconButton(
                 tooltip: 'Remove image',
-                onPressed: _busy
+                onPressed: _busy || widget.locked
                     ? null
                     : () {
                         setState(() => _error = null);
@@ -340,21 +379,23 @@ class _ImageSelectionPanelState extends State<ImageSelectionPanel> {
           Text(_error!, style: TextStyle(color: scheme.error)),
         ],
         const SizedBox(height: 20),
-        FilledButton.icon(
-          onPressed: _busy ? null : _choose,
+        OutlinedButton.icon(
+          onPressed: _busy || widget.locked ? null : _choose,
           icon: const Icon(Icons.upload_outlined),
           label: Text(selected == null ? 'Upload Image' : 'Replace Image'),
         ),
         const SizedBox(height: 12),
-        if (selected != null)
-          const Padding(
-            padding: EdgeInsets.only(bottom: 8),
-            child: Text('Image ready. Text extraction is coming soon.'),
-          ),
         FilledButton.icon(
-          onPressed: null,
-          icon: Icon(Icons.document_scanner_outlined),
-          label: Text('Extract Text'),
+          onPressed: selected == null || _busy || widget.locked
+              ? null
+              : widget.onExtract,
+          icon: widget.extracting
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.document_scanner_outlined),
+          label: Text(widget.extracting ? 'Extracting text…' : 'Extract Text'),
         ),
       ],
     );
