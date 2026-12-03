@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database import get_db
+from audit import add_event, audit_failures, identify_actor
 from models import User
 from security import get_current_user
 
@@ -34,16 +35,19 @@ def locked_user(db: Session, user_id: int) -> User:
 
 
 @router.post("/password")
+@audit_failures("password_change")
 def change_password(
     payload: PasswordUpdate,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ):
+    identify_actor(db, current_user)
     user = locked_user(db, current_user.id)
     if not password_hasher.verify(payload.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Your current password is incorrect.")
     if payload.current_password == payload.new_password:
         raise HTTPException(status_code=400, detail="Choose a different new password.")
     user.password_hash = password_hasher.hash(payload.new_password)
+    add_event(db, "password_change", actor=user.id, target=user.id)
     db.commit()
     return {"message": "Password updated successfully."}

@@ -1,6 +1,6 @@
+from asyncio import to_thread
 from datetime import datetime
 from io import BytesIO
-import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,14 +16,13 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from PIL import Image, UnidentifiedImageError
-import pytesseract
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from database import get_db
-from ml.preprocessing import preprocess_image
+from ml.signage_ocr_pipeline_fast import extract_signage_text_fast
 from models import DocumentRecord, User
 from security import get_current_user
 
@@ -36,7 +35,6 @@ router = APIRouter(
 
 BACKEND_DIR = Path(__file__).resolve().parent
 
-TESSDATA_DIR = BACKEND_DIR / "ml" / "tessdata"
 
 IMAGE_STORAGE_DIR = (
     BACKEND_DIR
@@ -46,6 +44,7 @@ IMAGE_STORAGE_DIR = (
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_IMAGE_PIXELS = 40_000_000
+OCR_MAX_WORKERS = 8
 
 ALLOWED_IMAGE_FORMATS = {
     "JPEG": {
@@ -62,10 +61,6 @@ ALLOWED_IMAGE_FORMATS = {
     },
 }
 
-
-# Tell Tesseract where the project's custom traineddata is located.
-# This affects only the backend Python process.
-os.environ["TESSDATA_PREFIX"] = str(TESSDATA_DIR)
 
 
 class DocumentResponse(BaseModel):
@@ -240,14 +235,9 @@ async def create_document(
                 _detect_image_metadata(image)
             )
 
-            # Fully decode the uploaded image before processing.
+            # Fully decode the upload once so malformed/truncated
+            # image files fail before OCR begins.
             image.load()
-
-            # Uses the same preprocessing pipeline that was
-            # tested with the custom Tesseract model.
-            processed_image = preprocess_image(
-                image
-            )
 
     except HTTPException:
         raise
@@ -265,33 +255,33 @@ async def create_document(
         )
 
     try:
-        original_ocr_text = (
-            pytesseract.image_to_string(
-                processed_image,
-                lang="ceb_sign_doc",
-                config="--psm 6",
-            )
+        # OCR is CPU/process-heavy. Run the synchronous staged OCR
+        # pipeline in a worker thread so this async FastAPI endpoint
+        # does not block the event loop while Tesseract is working.
+        ocr_result = await to_thread(
+            extract_signage_text_fast,
+            image_bytes,
+            max_workers=OCR_MAX_WORKERS,
         )
 
-    except pytesseract.TesseractNotFoundError:
+        original_ocr_text = ocr_result.text.strip()
+
+    except FileNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=(
-                "Tesseract OCR is not available "
-                "on the server."
+                "The OCR model or Tesseract executable "
+                "is not available on the server."
             ),
         )
 
-    except pytesseract.TesseractError:
+    except RuntimeError:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="OCR processing failed.",
         )
 
-    finally:
-        processed_image.close()
-
-    if not original_ocr_text.strip():
+    if not original_ocr_text:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(

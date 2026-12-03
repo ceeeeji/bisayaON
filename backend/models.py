@@ -100,7 +100,7 @@ class EmailOtpChallenge(Base):
     __tablename__ = "email_otp_challenges"
     __table_args__ = (
         CheckConstraint(
-            "purpose IN ('registration', 'dormant_login')",
+            "purpose IN ('registration', 'dormant_login', 'password_reset')",
             name="email_otp_challenges_purpose_check",
         ),
     )
@@ -211,27 +211,44 @@ class DocumentRecord(Base):
         nullable=True,
     )
 
+class UserSettings(Base):
+    __tablename__ = "user_settings"
+    __table_args__ = (CheckConstraint("default_translation_direction IN ('ceb_to_en', 'en_to_ceb')", name="user_settings_direction_check"),)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, autoincrement=False)
+    dark_mode: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
+    default_translation_direction: Mapped[str] = mapped_column(String(20), server_default="ceb_to_en", nullable=False)
+    show_document_history: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class ActivityLog(Base):
+    __tablename__ = "activity_logs"
+    __table_args__ = (CheckConstraint("status IN ('success', 'failed')", name="activity_logs_status_check"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    target_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    activity_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+
+
+class TranslationRecord(Base):
+    __tablename__ = "translations"
+    __table_args__ = (CheckConstraint("source_language IN ('ceb', 'en') AND target_language IN ('ceb', 'en') AND source_language <> target_language", name="translations_languages_check"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_id: Mapped[int | None] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"), index=True)
+    original_text: Mapped[str] = mapped_column(Text, nullable=False)
+    translated_text: Mapped[str] = mapped_column(Text, nullable=False)
+    source_language: Mapped[str] = mapped_column(String(10), nullable=False)
+    target_language: Mapped[str] = mapped_column(String(10), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
 if __name__ == "__main__":
     try:
-        User.__table__.create(
-            bind=engine,
-            checkfirst=True,
-        )
-
-        EmailOtpChallenge.__table__.create(
-            bind=engine,
-            checkfirst=True,
-        )
-
-        DocumentRecord.__table__.create(
-            bind=engine,
-            checkfirst=True,
-        )
-
-        print(
-            "Users, email OTP challenges, "
-            "and documents tables are ready."
-        )
-
+        Base.metadata.create_all(engine)
+        print("bisayaON tables are ready.")
     finally:
         engine.dispose()

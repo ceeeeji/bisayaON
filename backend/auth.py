@@ -11,6 +11,7 @@ from pydantic import (
     Field,
     SecretStr,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pwdlib import PasswordHash
@@ -19,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database import get_db
+from audit import add_event, audit_failures, identify_target, identify_event
 from mailer import MailDeliveryError, send_otp_email
 from models import EmailOtpChallenge, User
 from otp import (
@@ -45,6 +47,22 @@ password_hasher = PasswordHash.recommended()
 
 DORMANT_LOGIN_DAYS = 31
 OTP_ACCOUNT_LOCKOUT_MINUTES = 15
+
+LoginOtpPurpose = Literal[
+    "registration",
+    "dormant_login",
+]
+
+OtpPurpose = Literal[
+    "registration",
+    "dormant_login",
+    "password_reset",
+]
+
+FORGOT_PASSWORD_MESSAGE = (
+    "If an eligible account exists for that email, "
+    "a password reset code has been sent."
+)
 
 
 class OtpAuthSettings(BaseSettings):
@@ -117,10 +135,7 @@ class OtpChallengeResponse(BaseModel):
 
     challenge_id: int
 
-    purpose: Literal[
-        "registration",
-        "dormant_login",
-    ]
+    purpose: LoginOtpPurpose
 
     expires_in: int
     resend_available_in: int
@@ -181,6 +196,89 @@ class VerifyOtpRequest(BaseModel):
             return value.strip()
 
         return value
+
+
+class ForgotPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr = Field(max_length=254)
+
+    @field_validator(
+        "email",
+        mode="before",
+    )
+    @classmethod
+    def normalize_email(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower()
+
+        return value
+
+
+class ForgotPasswordResponse(BaseModel):
+    message: str
+
+
+class ResetPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr = Field(max_length=254)
+
+    otp: str = Field(
+        min_length=6,
+        max_length=6,
+        pattern=r"^\d{6}$",
+    )
+
+    new_password: str = Field(
+        min_length=8,
+        max_length=128,
+        repr=False,
+    )
+
+    confirm_new_password: str = Field(
+        min_length=8,
+        max_length=128,
+        repr=False,
+    )
+
+    @field_validator(
+        "email",
+        mode="before",
+    )
+    @classmethod
+    def normalize_reset_email(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower()
+
+        return value
+
+    @field_validator(
+        "otp",
+        mode="before",
+    )
+    @classmethod
+    def normalize_reset_otp(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+
+        return value
+
+    @model_validator(mode="after")
+    def passwords_must_match(self):
+        if (
+            self.new_password
+            != self.confirm_new_password
+        ):
+            raise ValueError(
+                "New password and confirmation do not match."
+            )
+
+        return self
+
+
+class PasswordResetResponse(BaseModel):
+    message: str
 
 
 _dummy_password_hash = password_hasher.hash(
@@ -303,10 +401,7 @@ def _consume_open_challenges(
 def _find_current_challenge(
     db: Session,
     user: User,
-    purpose: Literal[
-        "registration",
-        "dormant_login",
-    ],
+    purpose: OtpPurpose,
     now: datetime,
 ) -> EmailOtpChallenge | None:
     return db.scalar(
@@ -332,10 +427,7 @@ def _find_current_challenge(
 def _prepare_otp_challenge(
     db: Session,
     user: User,
-    purpose: Literal[
-        "registration",
-        "dormant_login",
-    ],
+    purpose: OtpPurpose,
 ) -> tuple[
     EmailOtpChallenge,
     str | None,
@@ -474,10 +566,9 @@ def _challenge_response(
 def _issue_otp_challenge(
     db: Session,
     user: User,
-    purpose: Literal[
-        "registration",
-        "dormant_login",
-    ],
+    purpose: LoginOtpPurpose,
+    *,
+    registration_created: bool = False,
 ) -> OtpChallengeResponse:
     challenge, otp_code, resend_available_in = (
         _prepare_otp_challenge(
@@ -508,6 +599,8 @@ def _issue_otp_challenge(
                 ),
             ) from None
 
+        if registration_created:
+            add_event(db, "registration", actor=user.id, target=user.id)
         db.commit()
         db.refresh(challenge)
 
@@ -520,11 +613,35 @@ def _issue_otp_challenge(
     )
 
 
+def _find_password_reset_challenge(
+    db: Session,
+    user: User,
+) -> EmailOtpChallenge | None:
+    return db.scalar(
+        select(EmailOtpChallenge)
+        .where(
+            EmailOtpChallenge.user_id
+            == user.id,
+            EmailOtpChallenge.purpose
+            == "password_reset",
+            EmailOtpChallenge.consumed_at.is_(
+                None
+            ),
+        )
+        .order_by(
+            EmailOtpChallenge.created_at.desc(),
+            EmailOtpChallenge.id.desc(),
+        )
+        .limit(1)
+    )
+
+
 @router.post(
     "/register",
     response_model=OtpChallengeResponse,
     status_code=201,
 )
+@audit_failures("registration")
 def register(
     data: RegisterRequest,
     db: Annotated[
@@ -576,6 +693,7 @@ def register(
             db,
             user,
             "registration",
+            registration_created=True,
         )
 
     except IntegrityError as exc:
@@ -606,6 +724,7 @@ def register(
         | OtpChallengeResponse
     ),
 )
+@audit_failures("login")
 def login(
     data: LoginRequest,
     db: Annotated[
@@ -624,6 +743,7 @@ def login(
         .with_for_update()
     )
 
+    identify_target(db, user)
     stored_hash = (
         user.password_hash
         if user is not None
@@ -683,6 +803,7 @@ def login(
         )
 
     user.last_login_at = now
+    add_event(db, "login", actor=user.id, target=user.id)
 
     db.commit()
     db.refresh(user)
@@ -703,9 +824,259 @@ def login(
 
 
 @router.post(
+    "/forgot-password",
+    response_model=ForgotPasswordResponse,
+    status_code=202,
+)
+def forgot_password(
+    data: ForgotPasswordRequest,
+    db: Annotated[
+        Session,
+        Depends(get_db),
+    ],
+):
+    user = db.scalar(
+        select(User)
+        .where(
+            User.email == str(data.email)
+        )
+        .with_for_update()
+    )
+
+    if (
+        user is None
+        or not user.is_active
+        or user.email_verified_at is None
+    ):
+        return ForgotPasswordResponse(
+            message=FORGOT_PASSWORD_MESSAGE
+        )
+
+    try:
+        challenge, otp_code, _ = (
+            _prepare_otp_challenge(
+                db,
+                user,
+                "password_reset",
+            )
+        )
+
+    except HTTPException as exc:
+        db.rollback()
+
+        if exc.status_code == 429:
+            return ForgotPasswordResponse(
+                message=FORGOT_PASSWORD_MESSAGE
+            )
+
+        raise
+
+    if otp_code is None:
+        db.commit()
+
+        return ForgotPasswordResponse(
+            message=FORGOT_PASSWORD_MESSAGE
+        )
+
+    try:
+        send_otp_email(
+            user.email,
+            otp_code,
+            purpose="password_reset",
+        )
+
+    except MailDeliveryError:
+        db.rollback()
+
+        # Keep the public response generic so this endpoint
+        # cannot be used to confirm whether an account exists.
+        return ForgotPasswordResponse(
+            message=FORGOT_PASSWORD_MESSAGE
+        )
+
+    db.commit()
+    db.refresh(challenge)
+
+    return ForgotPasswordResponse(
+        message=FORGOT_PASSWORD_MESSAGE
+    )
+
+
+@router.post(
+    "/reset-password",
+    response_model=PasswordResetResponse,
+)
+@audit_failures("password_reset")
+def reset_password(
+    data: ResetPasswordRequest,
+    db: Annotated[
+        Session,
+        Depends(get_db),
+    ],
+):
+    now = _utc_now()
+
+    user = db.scalar(
+        select(User)
+        .where(
+            User.email == str(data.email)
+        )
+        .with_for_update()
+    )
+
+    identify_target(db, user)
+    if (
+        user is None
+        or not user.is_active
+        or user.email_verified_at is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The password reset code is invalid "
+                "or has expired."
+            ),
+        )
+
+    _raise_if_otp_locked(
+        user,
+        now,
+    )
+
+    challenge = _find_password_reset_challenge(
+        db,
+        user,
+    )
+
+    if challenge is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The password reset code is invalid "
+                "or has expired."
+            ),
+        )
+
+    if now >= _ensure_utc(
+        challenge.expires_at
+    ):
+        challenge.consumed_at = now
+        db.commit()
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The password reset code is invalid "
+                "or has expired."
+            ),
+        )
+
+    otp_is_valid = verify_otp(
+        data.otp,
+        challenge.otp_hash,
+        otp_settings
+        .OTP_HMAC_SECRET
+        .get_secret_value(),
+    )
+
+    if not otp_is_valid:
+        challenge.attempt_count += 1
+        user.otp_failed_attempts += 1
+
+        if (
+            user.otp_failed_attempts
+            >= OTP_MAX_ATTEMPTS
+        ):
+            user.otp_locked_until = (
+                now
+                + timedelta(
+                    minutes=(
+                        OTP_ACCOUNT_LOCKOUT_MINUTES
+                    )
+                )
+            )
+
+            _consume_open_challenges(
+                db,
+                user.id,
+                now,
+            )
+
+            retry_after = _seconds_until(
+                user.otp_locked_until,
+                now,
+            )
+
+            db.commit()
+
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Too many incorrect verification "
+                    "attempts. OTP verification is "
+                    f"temporarily locked for "
+                    f"{OTP_ACCOUNT_LOCKOUT_MINUTES} "
+                    "minutes."
+                ),
+                headers={
+                    "Retry-After": str(
+                        retry_after
+                    ),
+                },
+            )
+
+        db.commit()
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The password reset code is invalid "
+                "or has expired."
+            ),
+        )
+
+    if password_hasher.verify(
+        data.new_password,
+        user.password_hash,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Choose a new password that is different "
+                "from your current password."
+            ),
+        )
+
+    user.password_hash = password_hasher.hash(
+        data.new_password
+    )
+
+    user.otp_failed_attempts = 0
+    user.otp_locked_until = None
+    user.otp_last_sent_at = None
+
+    _consume_open_challenges(
+        db,
+        user.id,
+        now,
+    )
+
+    add_event(db, "password_reset", actor=user.id, target=user.id)
+    db.commit()
+
+    return PasswordResetResponse(
+        message=(
+            "Password reset successfully. "
+            "You can now sign in with your new password."
+        )
+    )
+
+
+@router.post(
     "/verify-otp",
     response_model=LoginResponse,
 )
+@audit_failures("email_verification")
 def verify_email_otp(
     data: VerifyOtpRequest,
     db: Annotated[
@@ -719,6 +1090,9 @@ def verify_email_otp(
         EmailOtpChallenge,
         data.challenge_id,
     )
+
+    if initial_challenge is not None and initial_challenge.purpose == "dormant_login":
+        identify_event(db, "login_otp_verification")
 
     if initial_challenge is None:
         raise HTTPException(
@@ -738,6 +1112,7 @@ def verify_email_otp(
         .with_for_update()
     )
 
+    identify_target(db, user)
     if user is None:
         raise HTTPException(
             status_code=400,
@@ -903,6 +1278,11 @@ def verify_email_otp(
         now,
     )
 
+    if challenge.purpose == "registration":
+        add_event(db, "email_verification", actor=user.id, target=user.id)
+    else:
+        add_event(db, "login_otp_verification", actor=user.id, target=user.id)
+    add_event(db, "login", actor=user.id, target=user.id)
     db.commit()
     db.refresh(user)
 

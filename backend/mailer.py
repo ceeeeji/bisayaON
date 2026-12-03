@@ -46,7 +46,7 @@ def send_otp_email(
     purpose: str,
 ) -> None:
     """
-    Send a bisayaON verification OTP through the configured SMTP server.
+    Send a bisayaON OTP through the configured SMTP server.
 
     The OTP itself is supplied by the caller and is never stored here.
     """
@@ -69,6 +69,14 @@ def send_otp_email(
         explanation = (
             "Your bisayaON account requires email verification "
             "because it has not been used for at least 31 days."
+        )
+
+    elif purpose == "password_reset":
+        subject = "Reset your bisayaON password"
+        heading = "Reset your password"
+        explanation = (
+            "Use the verification code below to reset the password "
+            "for your bisayaON account."
         )
 
     else:

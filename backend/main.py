@@ -2,8 +2,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from translation import router as translation_router
+from tts import router as tts_router
 
 from admin import router as admin_router
+from preferences import router as preferences_router
 from auth import router as auth_router
 from account import router as account_router
 from documents import router as documents_router
@@ -23,10 +26,12 @@ app.add_middleware(
 
 
 app.include_router(admin_router)
+app.include_router(preferences_router)
 app.include_router(auth_router)
 app.include_router(account_router)
 app.include_router(documents_router)
-
+app.include_router(translation_router)
+app.include_router(tts_router)
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(
